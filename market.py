@@ -266,6 +266,7 @@ class MarketFeed:
         self.timeout = timeout
         self.last_error = ''       # آخرین خطا — برای لاگ و نمایش روی ماژول
         self._cache = {}
+        self._last_quote = {}      # آخرین قیمت سالم هر نماد — هرگز با صفر جایگزین نشود
         self.sources = dict(DEFAULT_SOURCES)
         self.set_sources(sources)
 
@@ -620,6 +621,8 @@ class MarketFeed:
         to = cache_bucket(QUOTE_TTL)
         frm = to - 86400
 
+        key = str(symbol or '').upper()
+
         def _fetch():
             for mkt in _candidates(symbol):
                 u = self._http_json(NOB_URL + '?' + urllib.parse.urlencode({
@@ -627,19 +630,27 @@ class MarketFeed:
                 }), self.timeout)
                 if not isinstance(u, dict) or u.get('s') != 'ok' or not u.get('c'):
                     continue
-                closes = [float(x) for x in u['c'] if x]
-                opens = [float(x) for x in u.get('o') or u['c'] if x]
+                closes = [float(x) for x in u['c'] if x and float(x) > 0]
+                opens = [float(x) for x in (u.get('o') or u['c']) if x and float(x) > 0]
                 if not closes:
                     continue
                 price = closes[-1]
+                if price <= 0:
+                    continue
                 base = opens[0] if opens else closes[0]
-                chg = ((price - base) / base * 100.0) if base else 0.0
+                chg = ((price - base) / base * 100.0) if base > 0 else 0.0
                 return {'symbol': symbol, 'price': price, 'changePct': chg,
                         'change_value': 0.0, 'unit': '', 'name': '',
                         'source': 'nobitex'}
             return None
 
-        return self._get(f'q|{symbol}', QUOTE_TTL, _fetch)
+        q = self._get(f'q|{symbol}', QUOTE_TTL, _fetch)
+        if q and float(q.get('price') or 0) > 0:
+            self._last_quote[key] = dict(q)
+            return q
+        # قطعی کوتاه نوبیتکس: آخرین قیمت سالم همان نماد برگردد (نه صفر/خالی)
+        prev = self._last_quote.get(key)
+        return dict(prev) if prev else None
 
     def _quote_brs(self, symbol):
         snap = self.snapshot()
@@ -693,7 +704,11 @@ class MarketFeed:
             if (tether is not None and bucket < 86400
                     and str(symbol).strip().upper() == 'USD'):
                 sc = tether.candles('usd', bucket, limit, from_ts, to_ts)
-                if len(sc) >= 2:
+                # تا وقتی تعداد نمونه‌ها به اندازهٔ کافی نیست (چارت چند-کندلی
+                # بی‌معنا نشود) همان تاریخچهٔ روزانه برمی‌گردد؛ نمودار دوم هم
+                # خودش با همان تایم‌فریم واقعی چارت هم‌تراز می‌شود.
+                need = max(2, min(int(limit), 24))
+                if len(sc) >= need:
                     return sc, 'tgju'
             key = f'tgfe|{symbol}|{interval}|{limit}|{from_ts}|{to_ts}'
             got = self._get(key, NOB_TTL,

@@ -328,6 +328,11 @@ def check():
     if not remote:
         return dict(status='error', message=err or 'نسخهٔ راه‌دور مشخص نشد', rev=local)
     if local == remote:
+        miss = missing_files()
+        if miss:
+            return dict(status='available',
+                        message=f'فایل‌های ماژول ناقص‌اند ({",".join(miss[:4])}) — نصب مجدد لازم است',
+                        rev=local)
         return dict(status='uptodate', message=f'ماژول به‌روز است ({local})', rev=local)
     return dict(status='available', message=f'نسخهٔ جدید موجود است: {local} → {remote}',
                 rev=local)
@@ -395,6 +400,51 @@ def _extract_tar(raw, tmp):
 
 def _has_module_files(d):
     return all(os.path.isfile(os.path.join(d, f)) for f in MODULE_FILES)
+
+
+def missing_files():
+    """فایل‌های ماژول که در پوشهٔ نصب نیستند (مثلاً فایل جدیدی که آپدیت
+    قبلی به‌خاطر لیست قدیمی کپی نکرده: tether.py)."""
+    return [f for f in MODULE_FILES if not os.path.isfile(os.path.join(PI_DIR, f))]
+
+
+def repair_missing():
+    """فقط فایل‌های ناقص را از همان نسخه (git یا آرشیو) برمی‌گرداند.
+    برای خودترمیمی هنگام شروع main.py — بدون نیاز به فرمان وب‌اپ."""
+    ok, err = _ready()
+    if not ok:
+        return dict(status='error', message=err, rev=git_rev())
+    miss = missing_files()
+    if not miss:
+        return dict(status='uptodate', message='همهٔ فایل‌های ماژول موجودند', rev=git_rev())
+    root = repo_root()
+    if root:
+        _run(['git', 'fetch', 'origin'], timeout=90, cwd=root)
+        rels = [os.path.relpath(os.path.join(PI_DIR, f), root) for f in miss]
+        code, out = _run(['git', 'checkout', '--'] + rels, timeout=30, cwd=root)
+        if code == 0 and not missing_files():
+            return dict(status='repaired', rev=git_rev(),
+                        message='فایل‌های ناقص از مخزن git برگشتند: ' + ', '.join(miss))
+    sha = remote_sha(fresh=True)
+    if not sha:
+        ver = _read(os.path.join(PI_DIR, 'VERSION'), 64)
+        sha = resolve_ref(ver) if ver else ''
+    if not sha:
+        return dict(status='error', rev=git_rev(),
+                    message='دریافت نسخهٔ مخزن راه‌دور ناموفق بود — اینترنت را بررسی کنید')
+    tmp, src = _download_tree(sha)
+    if not tmp:
+        return dict(status='error', rev=git_rev(), message='دانلود آرشیو ناموفق: ' + src)
+    try:
+        ok, err = _copy_module_files(src)
+        if not ok:
+            return dict(status='error', rev=git_rev(), message=err[:300])
+        short = sha[:7]
+        _write(os.path.join(PI_DIR, 'VERSION'), short)
+        return dict(status='repaired', rev=short,
+                    message='فایل‌های ناقص اصلاح شدند: ' + ', '.join(miss))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _describe_tree(tmp, limit=6):
@@ -512,6 +562,14 @@ def install():
                         rev=local0)
         local1 = git_rev()
         if local1 == local0:
+            miss = missing_files()
+            if miss:
+                root = repo_root()
+                rels = [os.path.relpath(os.path.join(PI_DIR, f), root) for f in miss]
+                _run(['git', 'checkout', '--'] + rels, timeout=30, cwd=root)
+                if not missing_files():
+                    return dict(status='installed', rev=local1,
+                                message=f'فایل‌های ناقص اصلاح شدند ({local1}) — ماژول ری‌استارت می‌شود')
             return dict(status='uptodate', message=f'همین حالا به‌روز بود ({local1})',
                         rev=local1)
         _refresh_service()          # بهترین تلاش (یونیت/نسخه)
@@ -526,8 +584,11 @@ def install():
                     message='دریافت نسخهٔ مخزن راه‌دور ناموفق بود '
                             f'({repo_url()}) — اینترنت/آدرس مخزن را بررسی کنید')
     short = sha[:7]
-    if local0 == short:
+    miss = missing_files()
+    if local0 == short and not miss:
         return dict(status='uptodate', message=f'همین حالا به‌روز بود ({short})', rev=short)
+    # اگر نسخه یکی است ولی فایل جدیدی کم است (مثل tether.py) باز هم آرشیو را
+    # بگیر و کپی کن — نه اینکه «به‌روز» برگردانیم و فایل هیچ‌وقت نصب نشود.
     tmp, src = _download_tree(sha)
     if not tmp:
         return dict(status='error', message='دانلود آرشیو ناموفق: ' + src, rev=local0)

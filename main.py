@@ -13,6 +13,7 @@ CryptoChart Client — ماژول رزبری پای زیرو
 
 import argparse
 import json
+import os
 import random
 import signal
 import socket
@@ -334,6 +335,19 @@ class _NullReporter:
         return None
 
 
+def _candles_daily(candles):
+    """کندل‌های چارت واقعاً روزانه‌اند؟ (مثلاً دلار در تایم‌فریم ریز که به
+    تاریخچهٔ روزانهٔ tgju برمی‌گردد) — برای هم‌ترازی نمودار دوم."""
+    try:
+        ts = sorted(int(c.get('t') or 0) for c in (candles or [])[-6:])
+    except Exception:
+        return False
+    diffs = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
+    if not diffs:
+        return False
+    return diffs[len(diffs) // 2] >= 80000
+
+
 def build_price(market, symbol, server_price, iran_info):
     """
     قیمت لحظه‌ای را از ماژول می‌گیرد (نوبیتکس برای کریپتو، tgju/BrsApi برای ایران)
@@ -366,6 +380,21 @@ def main():
     args = ap.parse_args()
 
     api = ApiClient(args.url)
+    # خودترمیمی: اگر فایل جدید ماژول (مثل tether.py) در آپدیت قبلی کپی نشده،
+    # همان نسخهٔ نصب‌شده/راه‌دور را دوباره بگیر و بعد ری‌استارت کن.
+    if updater is not None and hasattr(updater, 'missing_files'):
+        try:
+            missing = updater.missing_files()
+            if missing:
+                log(f'missing module files: {", ".join(missing)} — repairing')
+                res = updater.repair_missing()
+                log(f'repair: {res.get("status")} — {res.get("message", "")[:140]}')
+                if res.get('status') == 'repaired' and not updater.missing_files():
+                    log('module files repaired — restarting')
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                record_error('updater', f'repair failed: {res.get("message", "")[:160]}')
+        except Exception as e:
+            record_error('updater', f'repair: {type(e).__name__}: {e}')
     # همهٔ فچ‌های بازار هم‌زمان؛ کندترین منبع تعیین‌کنندهٔ سرعت چرخه است
     pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='market')
     wifi_reporter = WifiReporter(args.url)
@@ -412,7 +441,9 @@ def main():
     last_key = None         # کلید فریم سالم: (نماد، تایم‌فریم، بازه)
     last_candles = None
     last_price = None
+    last_prices = {}        # آخرین قیمت سالم هر نماد (هرگز با صفر جایگزین نشود)
     last_panes = {}         # کندل‌های سالم هر پنل: 'ETH:15m' → candles
+    last_pane_prices = {}   # آخرین قیمت سالم هر پنل: 'ETH:15m' → {price, changePct}
     last_overlay = None     # آخرین کندل سالم نمودار دوم (مقایسه‌ای)
 
     def next_wait():
@@ -564,7 +595,8 @@ def main():
                     if isinstance(p, dict) and p.get('symbol'):
                         k = str(p['symbol']) + ':' + str(p.get('interval') or '15m')
                         panes[k] = {'candles': [],
-                                    'price': {'price': 0.0, 'changePct': 0.0}}
+                                    'price': dict(last_pane_prices.get(k)
+                                                  or {'price': 0.0, 'changePct': 0.0})}
 
             # همهٔ فچ‌ها هم‌زمان شروع می‌شوند (قبلاً پشت‌سرهم بود و چهار پنل +
             # قیمت‌ها چند ثانیه چرخه را عقب می‌انداخت).
@@ -622,6 +654,16 @@ def main():
                 candles, source = None, ''
                 log(f'market feed error: {type(e).__name__}: {e}')
                 record_error('market', f'feed: {type(e).__name__}: {e}')
+            if overlay_on:
+                # اگر کندل‌های چارت اصلی واقعاً روزانه‌اند (دلار در تایم‌فریم ریز
+                # که به تاریخچهٔ روزانهٔ tgju برمی‌گردد)، نمودار دوم را هم روزانه
+                # بگیر تا از همان ابتدا روی هم بیفتند.
+                ov_iv_use = oiv
+                if oiv not in ('1d', '3d', '1w') and _candles_daily(candles):
+                    ov_iv_use = '1d'
+                if ov_iv_use != oiv:
+                    submit('overlay', lambda: unpack_feed(
+                        market.feed(osym, ov_iv_use, limit, 0, 0)))
             if candles is None:
                 candles = data.get('candles') or []
                 source = 'server'
@@ -654,9 +696,15 @@ def main():
                 log(f'price error: {type(e).__name__}: {e}')
                 record_error('market', f'price: {type(e).__name__}: {e}')
                 price = dict(last_price or {'price': 0.0, 'changePct': 0.0})
-            if not float(price.get('price') or 0) and last_price:
-                price = dict(last_price)      # قیمت آخرین فریم سالم بماند
-                stale_frame = True
+            sym_key = str(cfg.get('symbol') or '').upper()
+            if float(price.get('price') or 0) > 0:
+                last_prices[sym_key] = dict(price)
+                last_price = dict(price)
+            else:
+                prev = last_prices.get(sym_key) or last_price
+                if prev:
+                    price = dict(prev)    # قیمت صفر هرگز جای قیمت سالم را نگیرد
+                    stale_frame = True
 
             if panes and layout != 'single':
                 # بودجهٔ زمانی پنل‌ها: هرچه نرسید، کندل‌های سالم قبلی‌اش می‌ماند.
@@ -694,9 +742,19 @@ def main():
                                 timeout=max(0.2, pane_deadline - time.time()))
                         except Exception:
                             pq = None
-                    if pq:
+                    if pq and float(pq.get('price') or 0) > 0:
                         pf['price'] = {'price': pq['price'],
                                        'changePct': pq['changePct']}
+                    else:
+                        prevp = last_pane_prices.get(key)
+                        if prevp:
+                            pf['price'] = dict(prevp)
+                            pf['stale'] = True
+                        elif not float((pf.get('price') or {}).get('price') or 0):
+                            # هنوز قیمت سالمی نداشتیم → از آخرین بستن کندل
+                            pc = (pf.get('candles') or [{}])[-1].get('c')
+                            if pc and float(pc) > 0:
+                                pf['price'] = {'price': float(pc), 'changePct': 0.0}
 
             # ---- نمودار دوم روی همان چارت (مقایسه‌ای؛ مثل تتر و دلار) ----
             if overlay_on:
@@ -735,9 +793,16 @@ def main():
                     last_candles = candles
                 if float(price.get('price') or 0):
                     last_price = price
+                    last_prices[str(cfg.get('symbol') or '').upper()] = dict(price)
                 for key, pf in panes.items():
                     if pf.get('candles'):
                         last_panes[key] = pf['candles']
+                    pp = pf.get('price') or {}
+                    if float(pp.get('price') or 0) > 0:
+                        last_pane_prices[key] = {
+                            'price': float(pp.get('price') or 0),
+                            'changePct': float(pp.get('changePct') or 0),
+                        }
 
             # فرمان وای‌فای در انتظار؟
             cmd = data.get('wifiCmd') or {}

@@ -787,8 +787,12 @@ class ChartRenderer:
             self._polyline(pts, base, 2)
 
         # نمودار دوم مقایسه‌ای روی همان چارت (مثل تتر و دلار) — نرمال‌شده از اولین کندل
+        # (خطای نمودار دوم نباید رسم خطوط کاربر/قیمت را متوقف کند)
         if overlay:
-            self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0)
+            try:
+                self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0)
+            except Exception:
+                pass
 
         # خط/بازهٔ قیمت هدف (رنگی) — اسکیل را تغییر نمی‌دهد، فقط در ناحیهٔ رسم بریده می‌شود
         # (فیل بازه بالاتر، پشت کندل‌ها کشیده شد — اینجا فقط خط‌چین و تگ)
@@ -1216,14 +1220,7 @@ class ChartRenderer:
             return
         oc = overlay.get('candles') or []
         sym = str(overlay.get('symbol') or '')
-        if len(oc) < 2 or len(candles) < 2 or not sym:
-            return
-        try:
-            m0 = float(candles[0].get('c') or 0)
-            o0 = float(oc[0].get('c') or 0)
-        except (TypeError, ValueError):
-            return
-        if m0 <= 0 or o0 <= 0:
+        if len(oc) < 1 or len(candles) < 2 or not sym:
             return
         series = []
         for c in oc:
@@ -1235,10 +1232,11 @@ class ChartRenderer:
             if v > 0:
                 series.append((t, v))
         series.sort(key=lambda x: x[0])
-        if len(series) < 2:
+        if len(series) < 1:
             return
-        # نمودار دوم فقط از زمانی که داده دارد رسم می‌شود؛ و نسبت مقیاس از
-        # اولین کندل مشترک دو سری گرفته می‌شود تا خط از همان‌جا روی چارت اصلی بنشیند
+        # نمودار دوم از اولین کندل مشترک دو سری رسم می‌شود؛ نسبت مقیاس هم از
+        # مقدار نمودار دوم در همان لحظه گرفته می‌شود (حتی اگر تاریخچهٔ نمودار
+        # دوم قدیمی‌تر باشد) تا خط درست روی چارت اصلی بنشیند.
         start_t = series[0][0]
         base_i = None
         for i, c in enumerate(candles):
@@ -1251,15 +1249,21 @@ class ChartRenderer:
         if base_i is None:
             return
         try:
+            base_t = int(candles[base_i].get('t') or 0)
             mb = float(candles[base_i].get('c') or 0)
         except (TypeError, ValueError):
-            mb = 0.0
+            return
         if mb <= 0:
+            return
+        j = 0
+        while j + 1 < len(series) and series[j + 1][0] <= base_t:
+            j += 1
+        o0 = series[j][1]
+        if o0 <= 0:
             return
         ratio = mb / o0
         pts = []
-        j = 0
-        cur = series[0][1]
+        cur = o0
         for i in range(base_i, len(candles)):
             c = candles[i]
             try:
@@ -1271,20 +1275,19 @@ class ChartRenderer:
                 cur = series[j][1]
             yy = int(max(y0, min(y_bot - 1, y_of(cur * ratio))))
             pts.append((int(cx0 + i * slot), yy))
-        if len(pts) < 2:
-            return
-        color = (180, 120, 255)
-        self._polyline(pts, color, 1)
-        lab = sym.upper()[:12]
-        size = 9
-        try:
-            w = int(self.d.textlength(lab, font=self.fonts.get(size, True)))
-        except Exception:
-            w = len(lab) * 6
-        tx = max(px0 + 4, int(cx1 - w - 6))
-        ty = max(y0 + 10, y_bot - 8)
-        self.d.rectangle([tx - 2, ty - 8, tx + w + 2, ty + 8], fill=self.theme['bg'])
-        self._text((tx, ty), lab, size, color, True, 'lm')
+        if len(pts) >= 2:
+            color = (180, 120, 255)
+            self._polyline(pts, color, 1)
+            lab = sym.upper()[:12]
+            size = 9
+            try:
+                w = int(self.d.textlength(lab, font=self.fonts.get(size, True)))
+            except Exception:
+                w = len(lab) * 6
+            tx = max(px0 + 4, int(cx1 - w - 6))
+            ty = max(y0 + 10, y_bot - 8)
+            self.d.rectangle([tx - 2, ty - 8, tx + w + 2, ty + 8], fill=self.theme['bg'])
+            self._text((tx, ty), lab, size, color, True, 'lm')
         self._mark((px0, y0, cx1, y_bot))
 
     # ---------- رندر کامل ----------

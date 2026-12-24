@@ -24,6 +24,7 @@ import re
 import threading
 import time
 import urllib.request
+import urllib.parse
 
 PI_DIR = os.path.dirname(os.path.abspath(__file__))
 API_URL = 'https://lake.arzdigital.com/web/api/v1/pub/coins/tether'
@@ -48,12 +49,21 @@ _try_t = 0.0
 _fetching = False
 _last_error = ''
 
+# تاریخچهٔ تتر از ویجت بیتایکل (همان داده‌ای که ارزدیجیتال در صفحهٔ نمودار تتر
+# استفاده می‌کند) تا چارت تتر و نمودار دوم از همان ابتدا تاریخچه داشته باشند.
+BITY_URL = 'https://widget-data.bitycle.com/c1/api/exchange/widget_data'
+BITY_TIMEOUT = 6
+_BITY = {}          # tf → (expires_at, rows)
+_BITY_TF = ((86400, '1d'), (14400, '4h'), (3600, '1h'),
+            (1800, '30m'), (900, '15m'), (300, '5m'), (60, '1m'))
+
 
 def clear_memory():
     """کش حافظه (تست‌ها)."""
     global _try_t, _fetching, _last_error, _MEM
     with LOCK:
         _MEM = {'sig': None, 'rows': []}
+        _BITY.clear()
         _try_t = 0.0
         _fetching = False
         _last_error = ''
@@ -331,6 +341,104 @@ def sample_usd(price, chg=0.0):
         _append_locked([int(now), 0, 0, 0, price, float(chg or 0)])
 
 
+# ------------------------- تاریخچهٔ بیتایکل -------------------------
+def _bity_tf(bucket):
+    for sec, tf in _BITY_TF:
+        if bucket >= sec:
+            return tf
+    return '1m'
+
+
+def _bity_raw(tf):
+    """کندل‌های خام بیتایکل برای یک تایم‌فریم (با کش کوتاه؛ خطا → کش کهنه/خالی)."""
+    if os.environ.get('TETHER_HISTORY', '1') == '0':
+        return []
+    ttl = 1800 if tf == '1d' else 120
+    now = time.time()
+    with LOCK:
+        hit = _BITY.get(tf)
+    if hit and hit[0] > now:
+        return hit[1]
+    rows = []
+    try:
+        q = urllib.parse.urlencode({'symbol': 'USDTIRT', 'source': 'ramzinex_spot',
+                                    'time_frame': tf})
+        req = urllib.request.Request(BITY_URL + '?' + q, headers={
+            'User-Agent': UA, 'Accept': 'application/json',
+            'Origin': 'https://widget.bitycle.com',
+            'Referer': 'https://widget.bitycle.com/', 'Connection': 'close',
+        })
+        with urllib.request.urlopen(req, timeout=BITY_TIMEOUT) as r:
+            j = json.loads(r.read().decode('utf-8', 'replace'))
+        data = (j or {}).get('data') if isinstance(j, dict) else None
+        for c in (data or []):
+            try:
+                t = int(c.get('t') or 0)
+                cl = float(c.get('c') or 0)
+                op = float(c.get('o') or cl)
+                hi = float(c.get('h') or cl)
+                lo = float(c.get('l') or cl)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if t <= 0 or cl <= 0:
+                continue
+            hi = max(hi, op, cl)
+            lo = min(lo, op, cl)
+            rows.append({'t': t, 'o': op, 'h': hi, 'l': lo, 'c': cl, 'v': 0.0})
+        rows.sort(key=lambda x: x['t'])
+    except Exception as e:
+        global _last_error
+        _last_error = f'bitycle {type(e).__name__}: {e}'
+        rows = hit[1] if hit else []
+    with LOCK:
+        _BITY[tf] = (now + (ttl if rows else 30), rows)
+    return rows
+
+
+def _bity_history(bucket):
+    """کندل‌های تاریخی تتر هم‌باکت با نمونه‌ها/دلار (روزانه = ظهر UTC)."""
+    raw = _bity_raw(_bity_tf(bucket))
+    if not raw:
+        return []
+    out, cur = [], None
+    for c in raw:
+        t = int(c['t'])
+        bt = ((t // 86400) * 86400 + 43200) if bucket >= 86400 else (t // bucket) * bucket
+        if cur is None or cur['t'] != bt:
+            if cur is not None:
+                out.append(cur)
+            cur = {'t': bt, 'o': c['o'], 'h': c['h'], 'l': c['l'], 'c': c['c'], 'v': 0.0}
+        else:
+            if c['h'] > cur['h']:
+                cur['h'] = c['h']
+            if c['l'] < cur['l']:
+                cur['l'] = c['l']
+            cur['c'] = c['c']
+    if cur is not None:
+        out.append(cur)
+    if bucket > 86400:
+        out = _aggregate(out, bucket)
+    return out
+
+
+def _merge_history(base, extra):
+    """ادغام تاریخچه + نمونه‌ها؛ نمونهٔ تازه بستن را به‌روز می‌کند."""
+    m = {int(c['t']): dict(c) for c in (base or [])}
+    for c in (extra or []):
+        k = int(c['t'])
+        b = m.get(k)
+        if b is None:
+            m[k] = dict(c)
+        else:
+            b['h'] = max(b['h'], c['h'])
+            b['l'] = min(b['l'], c['l'])
+            b['c'] = c['c']
+            if not b.get('o'):
+                b['o'] = c['o']
+            m[k] = b
+    return [m[k] for k in sorted(m)]
+
+
 # ------------------------- کندل و قیمت -------------------------
 def _aggregate(candles, bucket):
     out, b = [], None
@@ -383,6 +491,10 @@ def candles(kind, bucket, limit=90, from_ts=0, to_ts=0):
         out.append(cur)
     if bucket > 86400:
         out = _aggregate(out, bucket)
+    if col == 1:                      # تتر: تاریخچهٔ بیتایکل زیر نمونه‌های ۳۰ثانیه‌ای
+        hist = _bity_history(bucket)
+        if hist:
+            out = _merge_history(hist, out)
     if from_ts or to_ts:
         out = [c for c in out
                if (not from_ts or c['t'] >= int(from_ts))
@@ -401,7 +513,18 @@ def quote_tether(symbol='USDT_IRT'):
         rows = _read_rows_locked()
     last = _latest_row(rows, 1)
     if not s and not last:
-        return None
+        # هنوز نمونه‌ای ثبت نشده (اولین اجرا/قطعی ارزدیجیتال) → آخرین بستن تاریخچه
+        h = _bity_history(86400)
+        if not h:
+            return None
+        price = float(h[-1]['c'])
+        prev = float(h[-2]['c']) if len(h) >= 2 else price
+        pct = ((price - prev) / prev * 100.0) if prev > 0 else 0.0
+        return {
+            'symbol': str(symbol or 'USDT_IRT'), 'price': price,
+            'changePct': pct, 'change_value': round(price * pct / (100.0 + pct), 4) if pct != -100 else 0.0,
+            'unit': 'Toman', 'name': 'تتر', 'source': 'arzdigital',
+        }
     if s and s.get('toman', 0) > 0:
         price = float(s['toman'])
         pct = float(s.get('chg') or 0)
