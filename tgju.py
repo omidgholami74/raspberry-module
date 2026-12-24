@@ -44,8 +44,8 @@ UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 CryptoChart-Pi/1.0'
 
 PAGE_TIMEOUT = 25      # صفحهٔ اصلی ~۱.۵ مگابایت است
 JSON_TIMEOUT = 12
-PAGE_TTL = 120         # کش قیمت‌های فهرست (snapshot)
-QUOTE_TTL = 60         # کش قیمت لحظه‌ای هر نماد (از همان صفحهٔ جدول)
+PAGE_TTL = 30          # کش قیمت‌های فهرست (snapshot) — تقریباً realtime
+QUOTE_TTL = 10         # کش قیمت لحظه‌ای هر نماد (از همان صفحهٔ جدول)
 CATALOG_TTL = 21600    # کش فهرست نمادها (نام/بخش) — ۶ ساعت
 HIST_TTL = 120         # کش تاریخچه/قیمت هر نماد
 NEG_TTL = 5            # کش خطا — کوتاه تا قطعیِ کوتاه سریع جبران شود

@@ -38,7 +38,7 @@ DEFAULT_BRANCH = 'main'
 
 # فایل‌هایی که ماژول از آن‌ها ساخته می‌شود — آپدیت فقط همین‌ها را عوض می‌کند
 MODULE_FILES = ('chart.py', 'main.py', 'mini_chart.py', 'wifi.py', 'hotspot.py',
-                'hotspot.sh', 'localui.py', 'market.py', 'tgju.py',
+                'hotspot.sh', 'localui.py', 'market.py', 'tgju.py', 'tether.py',
                 'updater.py', 'install.sh', 'netfix.sh')
 
 UA = 'CryptoChart-Pi/1.0'

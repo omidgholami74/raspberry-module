@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 
 from chart import ChartRenderer, Screen
 from wifi import scan as wifi_scan, current as wifi_current, connect as wifi_connect, WifiReporter
@@ -65,6 +66,16 @@ except Exception as _e:
     UPDATER_IMPORT_ERROR = f'{type(_e).__name__}: {_e}'
 else:
     UPDATER_IMPORT_ERROR = ''
+
+# نمونه‌گیری قیمت تتر (ارزدیجیتال) هر ۳۰ ثانیه — حتی وقتی تتر انتخاب نشده،
+# تا وقتی کاربر نمودار تتر/دلار را باز کرد تاریخچه آماده باشد.
+try:
+    import tether as tether_mod
+except Exception as _e:
+    tether_mod = None
+    TETHER_IMPORT_ERROR = f'{type(_e).__name__}: {_e}'
+else:
+    TETHER_IMPORT_ERROR = ''
 
 USER_AGENT = 'CryptoChart-Pi/1.0'
 POLL_WAIT = 45          # سرور تا ۱۵ ثانیه نگه می‌دارد + زمان دریافت فید؛ حاشیهٔ امن
@@ -355,6 +366,8 @@ def main():
     args = ap.parse_args()
 
     api = ApiClient(args.url)
+    # همهٔ فچ‌های بازار هم‌زمان؛ کندترین منبع تعیین‌کنندهٔ سرعت چرخه است
+    pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='market')
     wifi_reporter = WifiReporter(args.url)
     api_host = urllib.parse.urlparse(args.url).hostname or ''
     if MARKET_IMPORT_ERROR:
@@ -542,15 +555,73 @@ def main():
             r_from = int(cfg.get('rangeFrom') or 0)
             r_to = int(cfg.get('rangeTo') or 0)
             frame_key = (str(cfg.get('symbol')), str(cfg.get('interval')), r_from, r_to)
+            layout = cfg.get('layout', 'single')
+            panes = data.get('panes') or {}
+            if layout != 'single' and not panes:
+                # پاسخ سبک سرور: پنل‌ها را از کانفیگ بساز تا ماژول خودش فچ کند
+                count = 4 if layout == 'quad' else 2
+                for p in (cfg.get('panes') or [])[:count]:
+                    if isinstance(p, dict) and p.get('symbol'):
+                        k = str(p['symbol']) + ':' + str(p.get('interval') or '15m')
+                        panes[k] = {'candles': [],
+                                    'price': {'price': 0.0, 'changePct': 0.0}}
+
+            # همهٔ فچ‌ها هم‌زمان شروع می‌شوند (قبلاً پشت‌سرهم بود و چهار پنل +
+            # قیمت‌ها چند ثانیه چرخه را عقب می‌انداخت).
+            futs = {}
+
+            def submit(name, fn):
+                try:
+                    futs[name] = pool.submit(fn)
+                except Exception:
+                    pass
+
+            submit('feed', lambda: unpack_feed(
+                market.feed(cfg.get('symbol'), cfg.get('interval', '15m'),
+                            limit, r_from, r_to)))
+            submit('price', lambda: build_price(
+                market, cfg.get('symbol'), data.get('price'), data.get('iranInfo')))
+            if tether_mod is not None:
+                # نمونهٔ ۳۰ثانیه‌ای تتر در پس‌زمینه (نتیجه‌اش لازم نیست)
+                submit('tether_bg', lambda: tether_mod.sample_tether())
+
+            pane_tasks = {}
+            if panes and layout != 'single':
+                for key, pf in panes.items():
+                    if not isinstance(pf, dict) or ':' not in key:
+                        continue
+                    psym, piv = key.split(':', 1)
+                    # بازهٔ تاریخی و بازهٔ قیمتی هر پنل مستقل است
+                    pf_from = int(pf.get('rangeFrom') or 0)
+                    pf_to = int(pf.get('rangeTo') or 0)
+                    pane_tasks[key] = psym
+                    submit(('pfeed', key), lambda s=psym, iv=piv, f=pf_from, t=pf_to:
+                           unpack_feed(market.feed(s, iv, min(60, limit), f, t)))
+                    submit(('pquote', key), lambda s=psym: market.quote(s))
+
+            overlay = None
+            ov = cfg.get('overlay') or {}
+            overlay_on = (layout == 'single' and isinstance(ov, dict) and ov.get('enabled')
+                          and ov.get('symbol')
+                          and str(ov.get('symbol')).upper() != str(cfg.get('symbol') or '').upper())
+            osym = ''
+            if overlay_on:
+                osym = str(ov.get('symbol'))
+                # تایم‌فریم نمودار دوم همیشه برابر تایم‌فریم چارت اصلی است
+                oiv = str(cfg.get('interval') or '15m')
+                submit('overlay', lambda: unpack_feed(
+                    market.feed(osym, oiv, limit, 0, 0)))
+                # قیمت لحظه‌ای نماد دوم را هم بگیر (برای نمونه‌گیری ۳۰ثانیه‌ای دلار)
+                submit('oquote', lambda: market.quote(osym))
+
+            stale_frame = bool(data.get('stale'))
             try:
-                candles, source = unpack_feed(
-                    market.feed(cfg.get('symbol'), cfg.get('interval', '15m'),
-                                limit, r_from, r_to))
+                candles, source = (futs['feed'].result(timeout=20) if 'feed' in futs
+                                   else (None, ''))
             except Exception as e:
                 candles, source = None, ''
                 log(f'market feed error: {type(e).__name__}: {e}')
                 record_error('market', f'feed: {type(e).__name__}: {e}')
-            stale_frame = bool(data.get('stale'))
             if candles is None:
                 candles = data.get('candles') or []
                 source = 'server'
@@ -576,8 +647,9 @@ def main():
                 last_source = source
 
             try:
-                price, _src = build_price(market, cfg.get('symbol'),
-                                          data.get('price'), data.get('iranInfo'))
+                price, _src = (futs['price'].result(timeout=15) if 'price' in futs
+                               else build_price(market, cfg.get('symbol'),
+                                                data.get('price'), data.get('iranInfo')))
             except Exception as e:
                 log(f'price error: {type(e).__name__}: {e}')
                 record_error('market', f'price: {type(e).__name__}: {e}')
@@ -586,36 +658,25 @@ def main():
                 price = dict(last_price)      # قیمت آخرین فریم سالم بماند
                 stale_frame = True
 
-            layout = cfg.get('layout', 'single')
-            panes = data.get('panes') or {}
-            if layout != 'single' and not panes:
-                # پاسخ سبک سرور: پنل‌ها را از کانفیگ بساز تا ماژول خودش فچ کند
-                count = 4 if layout == 'quad' else 2
-                for p in (cfg.get('panes') or [])[:count]:
-                    if isinstance(p, dict) and p.get('symbol'):
-                        k = str(p['symbol']) + ':' + str(p.get('interval') or '15m')
-                        panes[k] = {'candles': [],
-                                    'price': {'price': 0.0, 'changePct': 0.0}}
             if panes and layout != 'single':
-                # چهار پنل × منابع کند اینترنتی می‌توانست تا ۴۰ ثانیه سیکل را
-                # عقب بیندازد و poll بعدی دیر شود (وب‌اپ «آفلاین» می‌دید).
-                # پس پنل‌ها بودجه دارند: هرچه نرسید، کندل‌های سالم قبلی‌اش می‌ماند.
+                # بودجهٔ زمانی پنل‌ها: هرچه نرسید، کندل‌های سالم قبلی‌اش می‌ماند.
                 pane_deadline = time.time() + PANE_BUDGET
                 for key, pf in panes.items():
-                    if not isinstance(pf, dict) or ':' not in key:
+                    if not isinstance(pf, dict) or key not in pane_tasks:
                         continue
+                    psym = pane_tasks[key]
+                    nc = None
                     if time.time() > pane_deadline:
                         if last_panes.get(key):
                             pf['candles'] = last_panes[key]
                             pf['stale'] = True
                         continue
-                    psym, piv = key.split(':', 1)
-                    # بازهٔ تاریخی و بازهٔ قیمتی هر پنل مستقل است
-                    pf_from = int(pf.get('rangeFrom') or 0)
-                    pf_to = int(pf.get('rangeTo') or 0)
                     try:
-                        nc, _src = unpack_feed(market.feed(psym, piv, min(60, limit),
-                                                           pf_from, pf_to))
+                        nc, _src = futs[('pfeed', key)].result(
+                            timeout=max(0.2, pane_deadline - time.time()))
+                    except FuturesTimeout:
+                        nc = None
+                        record_error('market', f'pane {psym}: timeout')
                     except Exception as e:
                         nc = None
                         record_error('market', f'pane {psym}: {type(e).__name__}: {e}')
@@ -626,25 +687,22 @@ def main():
                     elif last_panes.get(key):
                         pf['candles'] = last_panes[key]   # پنل خالی نپرد
                         pf['stale'] = True
-                    try:
-                        pq = market.quote(psym)
-                    except Exception:
-                        pq = None
+                    pq = None
+                    if ('pquote', key) in futs:
+                        try:
+                            pq = futs[('pquote', key)].result(
+                                timeout=max(0.2, pane_deadline - time.time()))
+                        except Exception:
+                            pq = None
                     if pq:
                         pf['price'] = {'price': pq['price'],
                                        'changePct': pq['changePct']}
 
             # ---- نمودار دوم روی همان چارت (مقایسه‌ای؛ مثل تتر و دلار) ----
-            overlay = None
-            ov = cfg.get('overlay') or {}
-            if layout == 'single' and isinstance(ov, dict) and ov.get('enabled') \
-                    and ov.get('symbol') \
-                    and str(ov.get('symbol')).upper() != str(cfg.get('symbol') or '').upper():
-                osym = str(ov.get('symbol'))
-                oiv = str(ov.get('interval') or cfg.get('interval') or '15m')
+            if overlay_on:
                 oc = None
                 try:
-                    oc, _osrc = unpack_feed(market.feed(osym, oiv, min(120, limit), 0, 0))
+                    oc, _osrc = futs['overlay'].result(timeout=15)
                 except Exception as e:
                     record_error('market', f'overlay {osym}: {type(e).__name__}: {e}')
                 if oc is None and last_overlay and last_overlay.get('symbol') == osym:
@@ -726,11 +784,9 @@ def main():
                     log(f'update {act} done — exiting for service restart')
                     break
 
-            # فاصلهٔ کوتاه بین دو poll — مصرف CPU نزدیک صفر
-            for _ in range(2):
-                if not running:
-                    break
-                time.sleep(0.5)
+            # فاصلهٔ خیلی کوتاه بین دو poll — به‌روزرسانی سریع و مصرف CPU کم
+            if running:
+                time.sleep(0.2)
 
         except KeyboardInterrupt:
             break
@@ -781,6 +837,10 @@ def main():
         hb_stop.set()
     except Exception:
         pass
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        pool.shutdown(wait=False)
     renderer.sc.close()
     log('bye')
 

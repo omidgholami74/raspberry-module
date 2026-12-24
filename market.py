@@ -44,6 +44,18 @@ except Exception as _e:      # فایل نبود/نیمه‌آپدیت → با�
 else:
     TGJU_IMPORT_ERROR = ''
 
+try:
+    import tether
+    from tether import is_tether as _is_tether
+except Exception as _e:      # فایل نبود → تتر از دادهٔ سرور
+    tether = None
+    TETHER_IMPORT_ERROR = f'{type(_e).__name__}: {_e}'
+
+    def _is_tether(_symbol):
+        return False
+else:
+    TETHER_IMPORT_ERROR = ''
+
 # ------------------------- منابع -------------------------
 NOB_URL = 'https://apiv2.nobitex.ir/market/udf/history'
 BRS_SNAP_URL = 'https://Api.BrsApi.ir/Market/Gold_Currency.php?key='
@@ -52,12 +64,13 @@ BRS_DEFAULT_KEY = 'Bh3LYInFHUrNlvWHLikv2sTiUYGwajqe'
 
 NOB_TIMEOUT = 10
 BRS_TIMEOUT = 12
-NOB_TTL = 30          # کش کندل کریپتو — تقریباً زنده
+NOB_TTL = 8           # کش کندل کریپتو — به‌روزرسانی سریع
 NEG_TTL = 5           # کش خطا (None) — کوتاه تا قطعیِ کوتاه سریع جبران شود
-QUOTE_TTL = 45        # کش قیمت لحظه‌ای
-SNAP_TTL = 60         # اسنپ‌شات بازار ایران
+QUOTE_TTL = 3         # کش قیمت لحظه‌ای — تقریباً realtime
+SNAP_TTL = 20         # اسنپ‌شات بازار ایران
 SNAP_MAXAGE = 3600    # در قطعی منبع، کش کهنه معتبر است
-TICKS_TTL = 30        # تیک ۲۴h
+TICKS_TTL = 10        # تیک ۲۴h
+TETHER_TTL = 3        # کندل‌های تتر از نمونه‌های ۳۰ثانیه‌ای
 DAILY_TTL = 21600     # کندل روزانه (۶ ساعت)
 DAILY_DAYS = 2000     # عمق تاریخچهٔ روزانه (~۵.۵ سال)
 RANGE_MAX = 3000      # سقف کندل خروجی (= بودجهٔ صفحه‌بندی نوبیتکس)
@@ -198,6 +211,24 @@ def _candidates(symbol: str):
 def _quote_only(symbol: str) -> bool:
     """نمادهای تومانی بدون تاریخچه (مثل USDT_IRT) → فقط کارت قیمت."""
     return symbol.upper().endswith('_IRT')
+
+
+def _merge_daily(base, extra):
+    """ادغام کندل‌های روزانهٔ نمونه‌ای (تتر/دلار) در تاریخچهٔ روزانهٔ tgju."""
+    days = {int(c['t']): dict(c) for c in (base or [])}
+    for c in (extra or []):
+        k = int(c['t'])
+        b = days.get(k)
+        if b is None:
+            days[k] = dict(c)
+        else:
+            b['h'] = max(b['h'], c['h'])
+            b['l'] = min(b['l'], c['l'])
+            b['c'] = c['c']
+            if not b.get('o'):
+                b['o'] = c['o']
+            days[k] = b
+    return [days[k] for k in sorted(days)]
 
 
 def _brs_symbol(s: str) -> str:
@@ -504,6 +535,8 @@ class MarketFeed:
         """True اگر رمزارز باشد (نوبیتکس)؛ False برای بازار ایران (tgju/برس‌آپ)."""
         if not symbol:
             return False
+        if _is_tether(symbol):
+            return False
         if _quote_only(symbol):
             return False
         # نماد بازار ایران (dلار/طلا/سکه/انرژی…) که tgju می‌شناسد
@@ -530,10 +563,21 @@ class MarketFeed:
         """
         if not symbol:
             return None
+        if _is_tether(symbol):
+            if tether is None:
+                return None
+            return tether.quote_tether(symbol)
         if self.is_crypto(symbol):
             return self._quote_nobitex(symbol)
         if self.source('iran') == 'tgju':
-            return tgju.quote(symbol) if tgju else None
+            q = tgju.quote(symbol) if tgju else None
+            # دلار: هر قیمت لحظه‌ای که می‌گیریم یک نمونهٔ ۳۰ثانیه‌ای هم ذخیره کن
+            if q and tether is not None and str(symbol).strip().upper() == 'USD':
+                try:
+                    tether.sample_usd(q.get('price'), q.get('changePct') or 0.0)
+                except Exception:
+                    pass
+            return q
         return self._quote_brs(symbol)
 
     # ---------------- tgju: بازار ایران ----------------
@@ -551,6 +595,15 @@ class MarketFeed:
             return None                 # خطای منبع → کش کوتاه (NEG_TTL)
         if not all_c:
             return [], 'tgju'
+        # دلار روزانه: کندل امروز/روزهای نمونه‌گیری‌شده با نمونه‌های ۳۰ثانیه‌ای
+        # کامل‌تر می‌شود (کف/سقف/بستن دقیق‌تر برای مقایسه با تتر)
+        if tether is not None and str(symbol).strip().upper() == 'USD':
+            try:
+                sd = tether.candles('usd', 86400, 500)
+                if sd:
+                    all_c = _merge_daily(all_c, sd)
+            except Exception:
+                pass
         if bucket > 86400:
             all_c = aggregate(all_c, bucket)
         c = all_c
@@ -611,6 +664,16 @@ class MarketFeed:
         limit = max(20, min(int(limit or 90), LIMIT_MAX))
         bucket = INTERVALS.get(interval, 900)
 
+        # ---- تتر: کندل از نمونه‌های ۳۰ثانیه‌ای ارزدیجیتال (هم‌باکت با دلار) ----
+        if _is_tether(symbol):
+            if tether is None:
+                return None, ''
+            key = f'tether|{bucket}|{limit}|{from_ts}|{to_ts}'
+            c = self._get(key, TETHER_TTL,
+                          lambda: tether.candles('usdt', bucket, limit,
+                                                 from_ts, to_ts) or None)
+            return (c or []), ('arzdigital' if c else '')
+
         if _quote_only(symbol):
             return [], 'quote-only'
 
@@ -623,6 +686,15 @@ class MarketFeed:
 
         # ---- بازار ایران ----
         if self.source('iran') == 'tgju' and tgju:
+            # دلار در تایم‌فریم زیر روزانه: از نمونه‌های ۳۰ثانیه‌ای tgju که
+            # دقیقاً هم‌باکت و هم‌بازهٔ تتر است (تا نمودار دوم روی همان چارت
+            # با همان تایم‌فریم بنشیند). تا وقتی ۲ کندل پر نشده، همان
+            # تاریخچهٔ روزانهٔ tgju برمی‌گردد.
+            if (tether is not None and bucket < 86400
+                    and str(symbol).strip().upper() == 'USD'):
+                sc = tether.candles('usd', bucket, limit, from_ts, to_ts)
+                if len(sc) >= 2:
+                    return sc, 'tgju'
             key = f'tgfe|{symbol}|{interval}|{limit}|{from_ts}|{to_ts}'
             got = self._get(key, NOB_TTL,
                             lambda: self._tgju_feed(symbol, bucket, limit,

@@ -58,10 +58,17 @@ class MiniChart:
         # اندازهٔ فونت برچسب‌های محور از fontScales.pane (٪)
         from chart import fmt_axis as _fa
         pax_size = max(6, int(9 * scale(None, fonts.get('pane', 100))))
-        f_pax = self.r.fonts.get(pax_size)
-        axw = int(max(d.textlength(_fa(v), font=f_pax) for v in (lo, hi,
-                    lo + (hi - lo) / 2))) + 8
-        axw = max(26, min(axw, int((x1 - x0) * 0.34)))
+        pw_panel = x1 - x0
+        cap = max(26, int(pw_panel * 0.34))
+        # اگر بلندترین برچسب در نوار محور جا نمی‌شود، فونت کم شود تا سرریز نکند
+        while True:
+            f_pax = self.r.fonts.get(pax_size)
+            wmax = max(d.textlength(_fa(v), font=f_pax) for v in (lo, hi,
+                        lo + (hi - lo) / 2))
+            if int(wmax) + 8 <= cap or pax_size <= 6:
+                break
+            pax_size -= 1
+        axw = max(26, min(int(wmax) + 8, cap))
         # نوار تاریخ پایین پنل — فقط اگر پنل به‌اندازهٔ کافی بلند باشد
         date_h = max(10, pax_size + 4) if (y1 - y0) >= 92 else 0
 
@@ -74,20 +81,33 @@ class MiniChart:
         price_sc = max(0.6, min(3.0, float(price_scale or 1.0)))
         price_size = max(9, int(11 * price_sc))
         chg_size = max(8, int(10 * price_sc))
+        from chart import fmt_price as _fp
+        ps = _fp(price) if price else ''
+        sym_txt = f'{symbol[:10]}'
+        iv_txt = interval.upper()
+        inner_w = pw_panel - pad * 2
+        # در پنل‌های باریک نماد/تایم‌فریم و قیمت روی هم می‌افتادند؛ نماد کوچک
+        # می‌شود تا هر دو بلوک جای خود را داشته باشند.
+        while sym_size > 8 and (
+                d.textlength(sym_txt, font=self.r.fonts.get(sym_size, True))
+                + 8 + d.textlength(iv_txt, font=self.r.fonts.get(tf_size))
+                + ((int(d.textlength(ps, font=self.r.fonts.get(price_size, True))) + 8)
+                   if ps else 0)) > inner_w:
+            sym_size -= 1
         # ارتفاع هدر با بزرگ‌شدن فونت قیمت هماهنگ تا قیمت/درصد جای خود را داشته باشند
         head_h = max(22, sym_size + 10, price_size + 8)
-        self.r._text((x0 + pad, y0 + head_h // 2), f'{symbol[:10]}', sym_size, t['text'], True, 'lm')
-        sw = d.textlength(symbol[:10], font=self.r.fonts.get(sym_size, True))
-        self.r._text((x0 + pad + sw + 8, y0 + head_h // 2), interval.upper(), tf_size, t['accent'], anchor='lm')
+        self.r._text((x0 + pad, y0 + head_h // 2), sym_txt, sym_size, t['text'], True, 'lm')
+        sw = d.textlength(sym_txt, font=self.r.fonts.get(sym_size, True))
+        tfw = d.textlength(iv_txt, font=self.r.fonts.get(tf_size))
+        self.r._text((x0 + pad + sw + 8, y0 + head_h // 2), iv_txt, tf_size, t['accent'], anchor='lm')
 
         # قیمت + درصد (بالا-چپ) — فونت درشت قیمت زنده
         ch_col = t['up'] if change_pct >= 0 else t['down']
-        if price:
-            from chart import fmt_price as _fp
-            ps = _fp(price)
-            # اگر عدد بزرگ جا نشد، اندازه به‌صورت خودتنظیم کوچک می‌شود (نه کمتر از پایه)
+        if ps:
+            # اگر عدد بزرگ جا نشد، اندازه به‌صورت خودتنظیم کوچک می‌شود
+            avail_pw = max(30, inner_w - (pad + sw + 8 + tfw) - 8)
             p_size = price_size
-            while p_size > 11 and d.textlength(ps, font=self.r.fonts.get(p_size, True)) > (x1 - x0) * 0.55:
+            while p_size > 9 and d.textlength(ps, font=self.r.fonts.get(p_size, True)) > avail_pw:
                 p_size -= 1
             pw = d.textlength(ps, font=self.r.fonts.get(p_size, True))
             self.r._text((x1 - pad - pw, y0 + head_h // 2), ps, p_size, ch_col, True, 'lm')
@@ -106,11 +126,18 @@ class MiniChart:
             return
 
         # شبکهٔ افقی + برچسب قیمت سمت راست پنل (محور Y)
+        # در پنل‌های کم‌ارتفاع برچسب‌ها روی هم می‌افتادند؛ فقط برچسب‌هایی
+        # کشیده می‌شوند که فاصلهٔ عمودی کافی دارند (خطوط شبکه سر جای خود می‌مانند).
+        lab_step = 1
+        band = gh / 5.0
+        while lab_step < 4 and band * lab_step < (pax_size + 4):
+            lab_step += 1
         for i in range(1, 5):
             gy = gy0 + gh * i / 5
             self.r._dashed_h(int(gy), gx0, gx1, t['grid'])
-            self.r._text((axx + 4, gy), _fa(hi - (hi - lo) * i / 5),
-                         pax_size, t['grid_txt'], anchor='lm')
+            if i % lab_step == 0:
+                self.r._text((axx + 4, gy), _fa(hi - (hi - lo) * i / 5),
+                             pax_size, t['grid_txt'], anchor='lm')
         self.r.d.line([(axx, gy0), (axx, gy1)], fill=t['sep'])
 
         fg = None
@@ -139,19 +166,20 @@ class MiniChart:
             for i, c in enumerate(candles):
                 x = int(gx0 + i * slot + slot / 2)
                 col = t['up'] if c['c'] >= c['o'] else t['down']
-                d.line([(x, int(Y(c['h']))), (x, int(Y(c['l'])))], fill=col)
+                # سایه و بدنه به ناحیهٔ رسم بریده می‌شوند تا روی هدر/تاریخ نیفتند
+                d.line([(x, clipY(c['h'])), (x, clipY(c['l']))], fill=col)
                 # ترتیب مهم است: در تصویر، کندل صعودی (c >= o) بازهٔ y کوچکتری
                 # دارد؛ اگر پیش از بررسی «بدنهٔ نازک» min/max نکنیم، bot - top
                 # منفی می‌شود و بدنهٔ کندل‌های سبز به یک خط یک‌پیکسلی تا می‌خورد
                 # (LCD با ادیتور و حالت تکی یکی نمی‌شد).
-                yo, yc = int(Y(c['o'])), int(Y(c['c']))
+                yo, yc = clipY(c['o']), clipY(c['c'])
                 top, bot = min(yo, yc), max(yo, yc)
                 if bot - top < 1:
                     bot = top + 1
                 d.rectangle([x - bw // 2, top, x + bw // 2, bot], fill=col)
         else:
             # line / area با فیل EMA سبک روی دیتای اصلی
-            pts = [(int(gx0 + i * slot + slot / 2), Y(v)) for i, v in enumerate(closes)]
+            pts = [(int(gx0 + i * slot + slot / 2), clipY(v)) for i, v in enumerate(closes)]
             col = t['line']
             if chart_type == 'area':
                 poly = [(gx0, gy1)] + pts + [(gx1, gy1)]
@@ -174,7 +202,7 @@ class MiniChart:
                     per = max(2, int(ent.get('period') or (ip.get(mid) or {}).get('period') or dflt))
                 except (TypeError, ValueError):
                     per = dflt
-                pts = [(int(gx0 + i * slot + slot / 2), Y(v))
+                pts = [(int(gx0 + i * slot + slot / 2), clipY(v))
                        for i, v in enumerate(sma_series(closes_all, per)) if v is not None]
                 self.r._polyline(pts, fg or t[ckey], 1)
         except Exception:
@@ -245,27 +273,37 @@ class MiniChart:
             span = candles[-1]['t'] - candles[0]['t']
             step = (candles[1]['t'] - candles[0]['t']) if n > 1 else 0
             show_date = span >= 86400 or step >= 3600
-            n_lab = max(2, min(4, gw // 60))
-            for k in range(n_lab):
-                idx = min(n - 1, int((k + 0.5) / n_lab * n))
-                tt = int(candles[idx]['t'])
+
+            def _xlab(tt):
                 if show_date:
                     if x_cal == 'gregorian':
                         g = time.gmtime(tt)
-                        lab = f'{g.tm_year}/{g.tm_mon:02d}/{g.tm_mday:02d}'
-                    else:
-                        jy, jm, jd = _e2j(tt)
-                        lab = f'{jy}/{jm:02d}/{jd:02d}'
-                else:
-                    lab = time.strftime('%H:%M', time.localtime(tt))
-                lx2 = int(gx0 + gw * (k + 0.5) / n_lab)
-                self.r._text((lx2, gy1 + date_h / 2), lab, pax_size,
+                        return f'{g.tm_year}/{g.tm_mon:02d}/{g.tm_mday:02d}'
+                    jy, jm, jd = _e2j(tt)
+                    return f'{jy}/{jm:02d}/{jd:02d}'
+                return time.strftime('%H:%M', time.localtime(tt))
+
+            # تعداد برچسب‌ها از طول متن و اندازهٔ فونت حساب می‌شود تا روی پنل‌های
+            # باریک تاریخ‌ها روی هم نیفتند (قبلاً حداقل ۲ برچسب بود و تداخل داشت).
+            # همین قاعده در وب‌اپ هم پیاده شده تا هر دو یکی بمانند.
+            lab_len = max(len(_xlab(int(candles[0]['t']))),
+                          len(_xlab(int(candles[-1]['t']))))
+            n_lab = max(1, min(4, int(gw // (lab_len * pax_size * 0.62 + 4))))
+            for k in range(n_lab):
+                idx = min(n - 1, int((k + 0.5) / n_lab * n))
+                tt = int(candles[idx]['t'])
+                lab = _xlab(tt)
+                lw = d.textlength(lab, font=self.r.fonts.get(pax_size))
+                lx2 = gx0 + gw * (k + 0.5) / n_lab
+                lx2 = max(gx0 + lw / 2, min(lx2, gx1 - lw / 2))
+                self.r._text((int(lx2), gy1 + date_h / 2), lab, pax_size,
                              t['grid_txt'], anchor='mm')
             self.r.d.line([(gx0, gy1), (gx1, gy1)], fill=t['sep'])
 
         # نقطهٔ انتهایی
         lx = int(gx0 + (n - 1) * slot + slot / 2)
-        d.ellipse([lx - 2, Y(closes[-1]) - 2, lx + 2, Y(closes[-1]) + 2], fill=ch_col)
+        ey = clipY(closes[-1])
+        d.ellipse([lx - 2, ey - 2, lx + 2, ey + 2], fill=ch_col)
 
         if stale:
             # بالای نوار تاریخ محور X — تا با برچسب‌های تاریخ تداخل نکند

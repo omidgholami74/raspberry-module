@@ -1148,6 +1148,9 @@ class ChartRenderer:
         x0 = self.W - 6 - w
         self._footer_right_x0 = int(x0)
         self._text((x0, y0 + h // 2), rt, 10, t['up'] if server_ok else t['down'], anchor='lm')
+        # فوتر هم باید در ناحیهٔ dirty باشد وگرنه به فریم‌بافر فلاش نمی‌شود
+        # (قبلاً LIVE/ساعت/IP روی LCD دیده نمی‌شد چون چیزی زیر فوتر را mark نمی‌کرد).
+        self._mark((0, y0, self.W, y0 + h))
 
     # ---------- رندر چندچارت ----------
     def _draw_multi(self, y0, h, cfg, panes):
@@ -1234,11 +1237,31 @@ class ChartRenderer:
         series.sort(key=lambda x: x[0])
         if len(series) < 2:
             return
-        ratio = m0 / o0
+        # نمودار دوم فقط از زمانی که داده دارد رسم می‌شود؛ و نسبت مقیاس از
+        # اولین کندل مشترک دو سری گرفته می‌شود تا خط از همان‌جا روی چارت اصلی بنشیند
+        start_t = series[0][0]
+        base_i = None
+        for i, c in enumerate(candles):
+            try:
+                if int(c.get('t') or 0) >= start_t:
+                    base_i = i
+                    break
+            except (TypeError, ValueError):
+                continue
+        if base_i is None:
+            return
+        try:
+            mb = float(candles[base_i].get('c') or 0)
+        except (TypeError, ValueError):
+            mb = 0.0
+        if mb <= 0:
+            return
+        ratio = mb / o0
         pts = []
         j = 0
         cur = series[0][1]
-        for i, c in enumerate(candles):
+        for i in range(base_i, len(candles)):
+            c = candles[i]
             try:
                 t = int(c.get('t') or 0)
             except (TypeError, ValueError):
@@ -1248,6 +1271,8 @@ class ChartRenderer:
                 cur = series[j][1]
             yy = int(max(y0, min(y_bot - 1, y_of(cur * ratio))))
             pts.append((int(cx0 + i * slot), yy))
+        if len(pts) < 2:
+            return
         color = (180, 120, 255)
         self._polyline(pts, color, 1)
         lab = sym.upper()[:12]

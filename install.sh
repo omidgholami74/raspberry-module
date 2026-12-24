@@ -89,7 +89,7 @@ echo "==> copying files to $INSTALL_DIR ..."
 mkdir -p "$INSTALL_DIR"
 # حیاتی: updater.py و install.sh هم کپی می‌شوند — آپدیت آنلاین ماژول
 # (check/install از وب‌اپ) بدون آن‌ها کار نمی‌کند
-MODULE_FILES="chart.py main.py mini_chart.py wifi.py hotspot.py hotspot.sh localui.py market.py tgju.py updater.py install.sh"
+MODULE_FILES="chart.py main.py mini_chart.py wifi.py hotspot.py hotspot.sh localui.py market.py tgju.py tether.py updater.py install.sh"
 for f in $MODULE_FILES; do
   if [ ! -f "$SRC_DIR/$f" ]; then
     echo "ERROR: $f در پوشهٔ ماژول نیست ($SRC_DIR) — نصب متوقف شد" >&2
@@ -123,7 +123,7 @@ if command -v python3 >/dev/null 2>&1; then
 import os, sys
 bad = []
 for name in ('chart.py', 'main.py', 'mini_chart.py', 'wifi.py', 'hotspot.py',
-             'localui.py', 'market.py', 'tgju.py', 'updater.py'):
+             'localui.py', 'market.py', 'tgju.py', 'tether.py', 'updater.py'):
     p = os.path.join(sys.argv[1], name)
     try:
         with open(p, 'rb') as fh:
