@@ -663,6 +663,76 @@ class MarketFeed:
                 'changePct': it['changePct'], 'change_value': it['change_value'],
                 'unit': it['unit'], 'name': it['name'], 'source': 'brsapi'}
 
+    # ---------------- tgju: کندل درون‌روزی امروز (دلار/طلا/سکه/ارز) ----------------
+    def _tgju_intraday(self, symbol, bucket, limit):
+        """کندل هم‌باکت از تیک‌های درون‌روزی امروز tgju + نمونه‌های ۳۰ثانیه‌ای دلار
+        (تا چارت تایم‌فریم ریز، زمان روی محور X داشته باشد و با تتر هم‌تراز شود).
+        بدون هیچ دادهٔ درون‌روزی → [] تا مسیر روزانهٔ قبلی اجرا شود."""
+        if tgju is None or not hasattr(tgju, 'intraday'):
+            return []
+        bucket = max(60, int(bucket or 900))
+        cand = {}
+        for tk in (tgju.intraday(symbol) or []):
+            try:
+                t = int(tk[0])
+                p = float(tk[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if t <= 0 or p <= 0:
+                continue
+            bt = t // bucket * bucket
+            b = cand.get(bt)
+            if b is None:
+                cand[bt] = {'t': bt, 'o': p, 'h': p, 'l': p, 'c': p, 'v': 0.0}
+            else:
+                if p > b['h']: b['h'] = p
+                if p < b['l']: b['l'] = p
+                b['c'] = p
+        # دلار: نمونه‌های ۳۰ثانیه‌ای هم‌باکت را ادغام کن (به‌روزتر از جدول امروز)
+        if tether is not None and str(symbol).strip().upper() == 'USD':
+            try:
+                sc = tether.candles('usd', bucket, limit) or []
+            except Exception:
+                sc = []
+            for c in sc:
+                bt = int(c.get('t') or 0)
+                if bt <= 0 or float(c.get('c') or 0) <= 0:
+                    continue
+                b = cand.get(bt)
+                if b is None:
+                    cand[bt] = dict(c)
+                else:
+                    b['h'] = max(b['h'], c['h'])
+                    b['l'] = min(b['l'], c['l'])
+                    b['c'] = c['c']
+                    if not b.get('o'):
+                        b['o'] = c['o']
+        if not cand:
+            return []
+        # قیمت لحظه‌ای را روی آخرین/کندل جاری بگذار (جدول امروز چند دقیقه تأخیر دارد)
+        try:
+            q = tgju.quote(symbol)
+        except Exception:
+            q = None
+        p = float((q or {}).get('price') or 0)
+        if p > 0:
+            nb = int(time.time()) // bucket * bucket
+            b = cand.get(nb)
+            if b is None:
+                if cand:
+                    last = cand[max(cand)]
+                    prev = float(last['c'])
+                    cand[nb] = {'t': nb, 'o': prev, 'h': max(prev, p),
+                                'l': min(prev, p), 'c': p, 'v': 0.0}
+            else:
+                if p > b['h']: b['h'] = p
+                if p < b['l']: b['l'] = p
+                b['c'] = p
+        out = [cand[k] for k in sorted(cand)]
+        if len(out) > limit:
+            out = out[-limit:]
+        return out
+
     # ---------------- کندل ----------------
     def feed(self, symbol, interval, limit, from_ts=0, to_ts=0):
         """
@@ -697,19 +767,15 @@ class MarketFeed:
 
         # ---- بازار ایران ----
         if self.source('iran') == 'tgju' and tgju:
-            # دلار در تایم‌فریم زیر روزانه: از نمونه‌های ۳۰ثانیه‌ای tgju که
-            # دقیقاً هم‌باکت و هم‌بازهٔ تتر است (تا نمودار دوم روی همان چارت
-            # با همان تایم‌فریم بنشیند). تا وقتی ۲ کندل پر نشده، همان
-            # تاریخچهٔ روزانهٔ tgju برمی‌گردد.
-            if (tether is not None and bucket < 86400
-                    and str(symbol).strip().upper() == 'USD'):
-                sc = tether.candles('usd', bucket, limit, from_ts, to_ts)
-                # تا وقتی تعداد نمونه‌ها به اندازهٔ کافی نیست (چارت چند-کندلی
-                # بی‌معنا نشود) همان تاریخچهٔ روزانه برمی‌گردد؛ نمودار دوم هم
-                # خودش با همان تایم‌فریم واقعی چارت هم‌تراز می‌شود.
-                need = max(2, min(int(limit), 24))
-                if len(sc) >= need:
-                    return sc, 'tgju'
+            # تایم‌فریم زیر روزانه (بدون بازهٔ تاریخی): کندل واقعی درون‌روزی از
+            # تیک‌های امروز tgju + نمونه‌های ۳۰ثانیه‌ای دلار — همان باکت‌های
+            # تتر، پس محور X ساعت تهران دارد و نمودار دوم روی همین چارت می‌نشیند.
+            if bucket < 86400 and not from_ts and not to_ts:
+                key = f'tgintra|{symbol}|{bucket}|{limit}'
+                ic = self._get(key, NOB_TTL,
+                               lambda: self._tgju_intraday(symbol, bucket, limit) or None)
+                if ic:
+                    return ic, 'tgju'
             key = f'tgfe|{symbol}|{interval}|{limit}|{from_ts}|{to_ts}'
             got = self._get(key, NOB_TTL,
                             lambda: self._tgju_feed(symbol, bucket, limit,

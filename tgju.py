@@ -38,7 +38,9 @@ TGJU_HISTORY_URL = 'https://platform.tgju.org/fa/tvdata/history'
 # منبع دوم (و امروز منبع اصلی) تاریخچه: جدول روزانهٔ خود سایت. tvdata بالای
 # مدتی است برای همهٔ نمادها «500» می‌دهد و چارت بازار ایران خالی می‌شد.
 TGJU_SUMMARY_URL = 'https://api.tgju.org/v1/market/indicator/summary-table-data/'
+TGJU_TODAY_URL = 'https://api.tgju.org/v1/market/indicator/today-table-data/'
 HISTORY_ROWS = 400     # ~۱۳ ماه کندل روزانه — سبک برای Pi، کافی برای چارت
+INTRADAY_TTL = 60      # کش تیک‌های درون‌روزی امروز (جدول «شاخص در روز جاری»)
 
 UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 CryptoChart-Pi/1.0'
 
@@ -49,6 +51,7 @@ QUOTE_TTL = 10         # کش قیمت لحظه‌ای هر نماد (از هم�
 CATALOG_TTL = 21600    # کش فهرست نمادها (نام/بخش) — ۶ ساعت
 HIST_TTL = 120         # کش تاریخچه/قیمت هر نماد
 NEG_TTL = 5            # کش خطا — کوتاه تا قطعیِ کوتاه سریع جبران شود
+_TODAY_RE = re.compile(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$')
 
 RIAL_TO_TOMAN = 0.1
 
@@ -570,15 +573,13 @@ def _patch_today(candles, slug):
     بدون این کار قیمت روی چارت ساعاتی «یخ» می‌ماند."""
     if not candles:
         return candles
-    row = None
-    for area in ('main', 'energy'):
-        pages = _cache_get('page|' + area)
-        if pages is _MISS or not pages:
-            continue
-        row = _rows_by_slug(pages).get(slug.upper())
-        if row:
-            break
-    price = float((row or {}).get('price') or 0) * scale_of(slug)
+    # قیمت لحظه‌ای را از همان صفحهٔ کش‌شدهٔ جدول بخوان (در صورت نبود کش،
+    # یک بار صفحهٔ مربوطه گرفته و کش می‌شود) — دقیقاً مثل tgju_snapshot در PHP
+    try:
+        row = _live_row(slug) or {}
+    except Exception:
+        row = {}
+    price = float(row.get('price') or 0) * scale_of(slug)
     if price <= 0:
         return candles
     today = int(time.time()) // 86400 * 86400 + 43200
@@ -661,6 +662,56 @@ def _tvdata_history(slug):
     if not isinstance(j, dict) or (j.get('s') or '') not in ('', 'ok'):
         return None
     return _day_candles(j)
+
+
+def _intraday_ticks(slug):
+    """تیک‌های درون‌روزی امروز (ساعت تهران) از جدول «شاخص در روز جاری».
+    خروجی: [(epoch_utc, price)] صعودی؛ خطا/بی‌داده → [] (کش کوتاه)."""
+    up = str(slug or '').upper()
+    if not up:
+        return []
+    key = 'intra|' + up
+    hit = _cache_get(key)
+    if hit is not _MISS:
+        return hit or []
+    url = TGJU_TODAY_URL + urllib.parse.quote(up.lower()) + '?lang=fa'
+    j = http_json(url, JSON_TIMEOUT)
+    out = []
+    if isinstance(j, dict) and isinstance(j.get('data'), list):
+        now = int(time.time())
+        # نیمه‌شب تهران (UTC+03:30) به‌صورت epoch میلادی
+        day0 = ((now + 12600) // 86400) * 86400 - 12600
+        mult = scale_of(up)
+        for r in j.get('data') or []:
+            if not isinstance(r, (list, tuple)) or len(r) < 2:
+                continue
+            p = num(r[0]) * mult
+            if p <= 0:
+                continue
+            m = _TODAY_RE.match(str(r[1]).strip())
+            if not m:
+                continue
+            t = (day0 + int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                 + int(m.group(3) or 0))
+            if t > now + 300:
+                t -= 86400
+            out.append((t, p))
+    out.sort(key=lambda x: x[0])
+    ded = []
+    for t, p in out:
+        if ded and ded[-1][0] == t:
+            ded[-1] = (t, p)
+        else:
+            ded.append((t, p))
+    return _cache_put(key, INTRADAY_TTL, ded or None) or []
+
+
+def intraday(symbol):
+    """تیک‌های درون‌روزی امروز نماد → [(epoch_utc, price)]؛ ناشناس/خطا → []"""
+    slug = resolve(symbol)
+    if not slug:
+        return []
+    return _intraday_ticks(slug)
 
 
 def history(symbol, force=False):

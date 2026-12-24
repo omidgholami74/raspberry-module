@@ -897,8 +897,8 @@ class ChartRenderer:
         if date_h and candles:
             span = candles[-1]['t'] - candles[0]['t']
             step = (candles[1]['t'] - candles[0]['t']) if len(candles) > 1 else 0
-            # تایم‌فریم ساعتی و بالاتر (یا بازه‌ی ≥۱ روز) → تاریخ؛ ریزتر → ساعت
-            show_date = span >= 86400 or step >= 3600
+            # فقط کندل روزانه به بالا → تاریخ؛ تایم‌فریم درون‌روزی → ساعت تهران
+            show_date = step >= 80000
             n = max(2, min(6, int((cx1 - px0) // 95)))
             self.d.rectangle([px0, y_bot, px1 - 1, y1 - 1], fill=t['bg'])
             self.d.line([(px0, y_bot), (cx1, y_bot)], fill=t['sep'])
@@ -915,7 +915,7 @@ class ChartRenderer:
                         jy, jm, jd = epoch_to_jalali(tt)
                         lab = f'{jy}/{jm:02d}/{jd:02d}'
                 else:
-                    lab = time.strftime('%H:%M', time.localtime(tt))
+                    lab = time.strftime('%H:%M', iran_clock(tt))
                 lx = int(px0 + (cx1 - px0) * (k + 0.5) / n)
                 self.d.text((lx, y_bot + date_h / 2), lab, font=f_ax,
                             fill=t['grid_txt'], anchor='mm')
@@ -1377,6 +1377,23 @@ class ChartRenderer:
             bottom = self.H - L['footer']
             self._draw_multi(y, bottom - y, cfg, cfg.get('panes') or [])
         else:
+            # نمودار دوم: چارت اصلی را از اولین کندل مشترک شروع کن تا هر دو خط
+            # از یک نقطه آغاز شوند و تمام عرض چارت را بپوشانند (مثل تتر/دلار).
+            if isinstance(overlay, dict):
+                try:
+                    oc_all = overlay.get('candles') or []
+                    ot = [int(c.get('t') or 0) for c in oc_all
+                          if isinstance(c, dict) and float(c.get('c') or 0) > 0]
+                    o_start = min(ot) if ot else 0
+                    if o_start > 0 and candles:
+                        m_start = int(candles[0].get('t') or 0)
+                        if o_start > m_start:
+                            trimmed = [c for c in candles
+                                       if int(c.get('t') or 0) >= o_start]
+                            if len(trimmed) >= 2:
+                                candles = trimmed
+                except Exception:
+                    pass
             data = candles if cfg.get('chartType') != 'heikin' else heikin_ashi(candles)
 
             prev_close = candles[-2]['c'] if len(candles) >= 2 else None

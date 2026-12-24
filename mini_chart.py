@@ -28,7 +28,7 @@ class MiniChart:
         x0, y0, x1, y1 = rect
         pad = 6
         # ایمپورت تنبل (مانند fmt_price) تا حلقهٔ ایمپورت ایجاد نشود
-        from chart import alert_phase, axis_gap, hex_to_rgb, scale
+        from chart import alert_phase, axis_gap, hex_to_rgb, iran_clock, scale
         fonts = fonts or {}
         pane_ind = pane_ind or {}
 
@@ -270,9 +270,8 @@ class MiniChart:
         # محور X — نوار تاریخ/زمان پایین پنل (شمسی یا میلادی از کانفیگ)
         if date_h:
             from chart import epoch_to_jalali as _e2j
-            span = candles[-1]['t'] - candles[0]['t']
             step = (candles[1]['t'] - candles[0]['t']) if n > 1 else 0
-            show_date = span >= 86400 or step >= 3600
+            show_date = step >= 80000            # فقط روزانه به بالا تاریخ؛ درون‌روزی ساعت تهران
 
             def _xlab(tt):
                 if show_date:
@@ -281,7 +280,7 @@ class MiniChart:
                         return f'{g.tm_year}/{g.tm_mon:02d}/{g.tm_mday:02d}'
                     jy, jm, jd = _e2j(tt)
                     return f'{jy}/{jm:02d}/{jd:02d}'
-                return time.strftime('%H:%M', time.localtime(tt))
+                return time.strftime('%H:%M', iran_clock(tt))
 
             # تعداد برچسب‌ها از طول متن و اندازهٔ فونت حساب می‌شود تا روی پنل‌های
             # باریک تاریخ‌ها روی هم نیفتند (قبلاً حداقل ۲ برچسب بود و تداخل داشت).
