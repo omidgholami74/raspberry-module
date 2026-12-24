@@ -519,6 +519,8 @@ class ChartRenderer:
         self._alert_active = False  # آلارم بازهٔ قیمتی فعال است؟
         self._blink = True          # فاز چشمک آلارم (اولین فاز: قرمز)
         self._last_price_y = None   # ارتفاع خط قیمت لحظه‌ای (برای حالت callout)
+        self.module_ip = ''         # IP ماژول — کنار ساعت/LIVE در فوتر نمایش داده می‌شود
+        self._footer_right_x0 = self.W  # شروع متن راست فوتر (برای پاک‌سازی کامل در status)
 
     # ---------- ابزار داخلی ----------
     def _mark(self, rect):
@@ -655,7 +657,7 @@ class ChartRenderer:
     # ---------- چارت قیمت ----------
     def _draw_price(self, rect, candles, ind_on, chart_type, candle_mode, last_price, prev_close,
                     mark_from=0.0, mark_to=0.0, x_cal='jalali', ind_params=None,
-                    marks_list=None, trend_lines=None):
+                    marks_list=None, trend_lines=None, overlay=None):
         t = self.theme
         x0, y0, x1, y1 = rect
         axw = self._axis_w
@@ -783,6 +785,10 @@ class ChartRenderer:
                 self.d.line([(px0, yy), (cx1 - 1, yy)], fill=col)
             self.d.polygon(poly, fill=None)
             self._polyline(pts, base, 2)
+
+        # نمودار دوم مقایسه‌ای روی همان چارت (مثل تتر و دلار) — نرمال‌شده از اولین کندل
+        if overlay:
+            self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0)
 
         # خط/بازهٔ قیمت هدف (رنگی) — اسکیل را تغییر نمی‌دهد، فقط در ناحیهٔ رسم بریده می‌شود
         # (فیل بازه بالاتر، پشت کندل‌ها کشیده شد — اینجا فقط خط‌چین و تگ)
@@ -1135,8 +1141,13 @@ class ChartRenderer:
         self._text((6, y0 + h // 2), left, 10, t['dim'], anchor='lm')
         clock = time_stamp(ts)
         rt = f'LIVE {clock}' if server_ok else f'CACHE {clock}'
+        ip = str(getattr(self, 'module_ip', '') or '')
+        if ip:
+            rt += f' · {ip}'
         w = self.d.textlength(rt, font=self.fonts.get(10))
-        self._text((self.W - 6 - w, y0 + h // 2), rt, 10, t['up'] if server_ok else t['down'], anchor='lm')
+        x0 = self.W - 6 - w
+        self._footer_right_x0 = int(x0)
+        self._text((x0, y0 + h // 2), rt, 10, t['up'] if server_ok else t['down'], anchor='lm')
 
     # ---------- رندر چندچارت ----------
     def _draw_multi(self, y0, h, cfg, panes):
@@ -1194,8 +1205,65 @@ class ChartRenderer:
                     price_scale=getattr(self, '_price_scale', 1.0),
                     x_cal=cfg.get('xAxisCal') or 'jalali')
 
+    # ---------- نمودار دوم مقایسه‌ای روی همان چارت ----------
+    def _draw_overlay_compare(self, overlay, candles, y_of, px0, cx1, y0, y_bot, slot, cx0):
+        """نمودار دوم را با درصد تغییر نسبت به اولین کندل روی اسکیل چارت اصلی می‌کشد.
+        مثل مقایسهٔ تتر و دلار: هر دو از یک نقطه شروع می‌شوند و حرکتشان دیده می‌شود."""
+        if not isinstance(overlay, dict):
+            return
+        oc = overlay.get('candles') or []
+        sym = str(overlay.get('symbol') or '')
+        if len(oc) < 2 or len(candles) < 2 or not sym:
+            return
+        try:
+            m0 = float(candles[0].get('c') or 0)
+            o0 = float(oc[0].get('c') or 0)
+        except (TypeError, ValueError):
+            return
+        if m0 <= 0 or o0 <= 0:
+            return
+        series = []
+        for c in oc:
+            try:
+                t = int(c.get('t') or 0)
+                v = float(c.get('c') or 0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if v > 0:
+                series.append((t, v))
+        series.sort(key=lambda x: x[0])
+        if len(series) < 2:
+            return
+        ratio = m0 / o0
+        pts = []
+        j = 0
+        cur = series[0][1]
+        for i, c in enumerate(candles):
+            try:
+                t = int(c.get('t') or 0)
+            except (TypeError, ValueError):
+                t = 0
+            while j + 1 < len(series) and series[j + 1][0] <= t:
+                j += 1
+                cur = series[j][1]
+            yy = int(max(y0, min(y_bot - 1, y_of(cur * ratio))))
+            pts.append((int(cx0 + i * slot), yy))
+        color = (180, 120, 255)
+        self._polyline(pts, color, 1)
+        lab = sym.upper()[:12]
+        size = 9
+        try:
+            w = int(self.d.textlength(lab, font=self.fonts.get(size, True)))
+        except Exception:
+            w = len(lab) * 6
+        tx = max(px0 + 4, int(cx1 - w - 6))
+        ty = max(y0 + 10, y_bot - 8)
+        self.d.rectangle([tx - 2, ty - 8, tx + w + 2, ty + 8], fill=self.theme['bg'])
+        self._text((tx, ty), lab, size, color, True, 'lm')
+        self._mark((px0, y0, cx1, y_bot))
+
     # ---------- رندر کامل ----------
-    def render(self, candles, cfg, price_info, server_ok=True, ts=None, panes=None):
+    def render(self, candles, cfg, price_info, server_ok=True, ts=None, panes=None, overlay=None):
         import time as _t
         ts = ts or int(_t.time())
 
@@ -1297,7 +1365,8 @@ class ChartRenderer:
                              cfg.get('xAxisCal') or 'jalali',
                              ind_params=ipn,
                              marks_list=mrec.get('list') or [],
-                             trend_lines=trend_lines_for(cfg, sym_main))
+                             trend_lines=trend_lines_for(cfg, sym_main),
+                             overlay=(overlay if isinstance(overlay, dict) else None))
             # نماد + تایم‌فریم روی خود چارت (حالت تکی) — به‌جای هدر
             self._draw_chart_title(price_rect, cfg)
             if alert:
@@ -1332,10 +1401,13 @@ class ChartRenderer:
         self.theme = t
         self.d.rectangle([0, 0, self.W, self.H], fill=t['bg'])
         cx, cy = self.W // 2, self.H // 2
-        self._text((cx, cy - 26), 'CryptoChart', 26, t['text'], True, 'mm')
-        self._text((cx, cy + 6), 'Raspberry Pi Zero · Framebuffer Renderer', 12, t['dim'], anchor='mm')
+        self._text((cx, cy - 34), 'CryptoChart', 26, t['text'], True, 'mm')
+        self._text((cx, cy - 8), 'Raspberry Pi Zero · Framebuffer Renderer', 12, t['dim'], anchor='mm')
+        ip = str(getattr(self, 'module_ip', '') or '')
+        if ip:
+            self._text((cx, cy + 10), f'Module IP  {ip}', 12, t['accent'], True, 'mm')
         for i in range(24):
-            self.d.rectangle([cx - 120 + i * 10, cy + 26, cx - 114 + i * 10, cy + 32],
+            self.d.rectangle([cx - 120 + i * 10, cy + 28, cx - 114 + i * 10, cy + 34],
                              fill=t['accent'] if i % 3 == 0 else t['grid'])
         self.sc.flush(self.img)
         self._dirty = None
@@ -1352,12 +1424,16 @@ class ChartRenderer:
         txt = 'LIVE' if ok else 'OFFLINE'
         if note:
             txt += ' · ' + str(note)[:18]
+        ip = str(getattr(self, 'module_ip', '') or '')
+        if ip:
+            txt += ' · ' + ip
         w = int(self.d.textlength(txt, font=self.fonts.get(10))) + 22
         x0 = max(0, self.W - 6 - w)
         col = t['up'] if ok else t['down']
         # فقط همین تکهٔ کوچک نوار پایین بازنویسی/فلاش می‌شود؛ عرضِ پاک‌سازی
-        # شامل نشانگر قبلی هم می‌شود تا متن بلندترِ «OFFLINE · 12s» نماند.
-        x_clear = min(x0, getattr(self, '_status_x0', self.W))
+        # شامل نشانگر قبلی و متن راست فوتر (ساعت/IP) هم می‌شود تا چیزی نماند.
+        x_clear = min(x0, getattr(self, '_status_x0', self.W),
+                      getattr(self, '_footer_right_x0', self.W))
         self._status_x0 = x0
         self.d.rectangle([x_clear, y0, self.W, y0 + h], fill=t['panel'])
         self.d.ellipse([x0 + 4, cy - 3, x0 + 10, cy + 3], fill=col)
@@ -1430,5 +1506,15 @@ class ChartRenderer:
         self._dirty = None
 
 
+IRAN_TZ_OFFSET = 3 * 3600 + 1800   # Asia/Tehran = UTC+03:30 (از ۱۴۰۱ بدون تغییر ساعت)
+
+
+def iran_clock(ts=None):
+    """ساعت ایران (UTC+03:30) به‌صورت struct_time — مستقل از timezone سیستم."""
+    t = time.time() if ts is None else ts
+    return time.gmtime(t + IRAN_TZ_OFFSET)
+
+
 def time_stamp(ts):
-    return time.strftime('%H:%M:%S', time.localtime(ts))
+    """ساعت کنار LIVE/CACHE در فوتر همیشه به وقت ایران است."""
+    return time.strftime('%H:%M:%S', iran_clock(ts))

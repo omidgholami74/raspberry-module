@@ -20,6 +20,7 @@ report   → نتیجه به سرور گزارش می‌شود (UpdateReporter)
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -41,7 +42,8 @@ MODULE_FILES = ('chart.py', 'main.py', 'mini_chart.py', 'wifi.py', 'hotspot.py',
                 'updater.py', 'install.sh', 'netfix.sh')
 
 UA = 'CryptoChart-Pi/1.0'
-HTTP_TIMEOUT = 30
+HTTP_TIMEOUT = 15
+_REMOTE_CACHE = {'sha': '', 'ts': 0.0}     # check → install بدون درخواست تکراری به گیت‌هاب
 ARCHIVE_HOST = 'https://codeload.github.com'
 API_HOST = 'https://api.github.com'
 # مودول با کاربر سرویس (dietpi/pi) اجرا می‌شود، پس برای بازنویسی یونیت systemd
@@ -167,27 +169,59 @@ def _http_get(url, timeout=HTTP_TIMEOUT, token=''):
         return r.read()
 
 
-def remote_sha():
+def remote_sha(fresh=False):
     """هش کامل commit شاخه در مخزن راه‌دور — GitHub API، با fallback به
-    git ls-remote (اگر git نصب باشد). خالی یعنی نشد."""
+    git ls-remote (اگر git نصب باشد). خالی یعنی نشد.
+    نتیجه ۹۰ ثانیه کش می‌شود تا check و install دو بار گیت‌هاب را نزنند."""
+    now = time.time()
+    if (not fresh and _REMOTE_CACHE['sha']
+            and (now - _REMOTE_CACHE['ts']) < 90):
+        return _REMOTE_CACHE['sha']
     owner, name = _parse_repo(repo_url())
     branch = branch_name()
+    sha = ''
     if owner and name:
         url = f'{API_HOST}/repos/{owner}/{name}/commits/{urllib.parse.quote(branch)}'
         try:
             j = json.loads(_http_get(url, token=_repo_token()).decode('utf-8', 'replace'))
             sha = str((j or {}).get('sha') or '')
-            if len(sha) >= 7:
+        except Exception:
+            sha = ''
+    if len(sha) < 7:
+        sha = ''
+        code, out = _run(['git', 'ls-remote', repo_url(), f'refs/heads/{branch}'], timeout=45)
+        if code == 0:
+            for line in out.splitlines():
+                parts = line.split()
+                if parts and len(parts[0]) >= 7 and parts[0].isalnum():
+                    sha = parts[0]
+                    break
+    if sha:
+        _REMOTE_CACHE['sha'] = sha
+        _REMOTE_CACHE['ts'] = now
+    return sha
+
+
+def resolve_ref(ref):
+    """هش کوتاه/کامل/نام شاخه → هش کامل commit (برای برگشت نسخه)."""
+    ref = str(ref or '').strip()
+    if not ref:
+        return ''
+    owner, name = _parse_repo(repo_url())
+    if owner and name:
+        url = f'{API_HOST}/repos/{owner}/{name}/commits/{urllib.parse.quote(ref)}'
+        try:
+            j = json.loads(_http_get(url, timeout=HTTP_TIMEOUT, token=_repo_token()).decode('utf-8', 'replace'))
+            sha = str((j or {}).get('sha') or '')
+            if re.match(r'^[0-9a-fA-F]{40}$', sha):
                 return sha
         except Exception:
             pass
-    code, out = _run(['git', 'ls-remote', repo_url(), f'refs/heads/{branch}'], timeout=45)
-    if code == 0:
-        for line in out.splitlines():
-            parts = line.split()
-            if parts and len(parts[0]) >= 7 and parts[0].isalnum():
-                return parts[0]
-    return ''
+    if repo_root():
+        code, out = _run(['git', 'rev-parse', ref], timeout=10, cwd=repo_root())
+        if code == 0 and re.match(r'^[0-9a-fA-F]{40}$', out.strip()):
+            return out.strip()
+    return ref if re.match(r'^[0-9a-fA-F]{7,40}$', ref) else ''
 
 
 def _remote_rev_git():
@@ -511,18 +545,70 @@ def install():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def rollback(ref):
+    """برگشت ماژول به یک کامیت خاص (هش کوتاه یا کامل).
+    نسخهٔ فعلی در پیام گزارش می‌ماند؛ فایل‌های ناقص هم هرگز نصب نمی‌شوند."""
+    ok, err = _ready()
+    if not ok:
+        return dict(status='error', message=err, rev=git_rev())
+    ref = str(ref or '').strip()
+    if not ref:
+        return dict(status='error', message='کامیت مقصد مشخص نیست', rev=git_rev())
+    local0 = git_rev()
+    full = resolve_ref(ref)
+    if not full:
+        return dict(status='error', message='کامیت نامعتبر است: ' + ref[:40], rev=local0)
+
+    # ---------- حالت git ----------
+    if repo_root():
+        root = repo_root()
+        code, out = _run(['git', 'fetch', 'origin'], timeout=90, cwd=root)
+        if code != 0:
+            return dict(status='error', rev=local0,
+                        message='git fetch failed: ' + out.strip()[:120])
+        code, out = _run(['git', 'reset', '--hard', full], timeout=60, cwd=root)
+        if code != 0:
+            return dict(status='error', rev=local0,
+                        message='git reset failed: ' + out.strip()[:120])
+        local1 = git_rev()
+        env = dict(os.environ)
+        env['CRYPTOCHART_REV'] = local1
+        _refresh_service(env=env)
+        return dict(status='rolled_back', rev=local1, from_rev=local0,
+                    message=f'برگشت به {local1} (از {local0}) — ماژول ری‌استارت می‌شود')
+
+    # ---------- حالت نصب کپی‌شده (بدون git) ----------
+    tmp, src = _download_tree(full)
+    if not tmp:
+        return dict(status='error', rev=local0, message='دانلود آرشیو ناموفق: ' + src)
+    try:
+        ok, err = _copy_module_files(src)
+        if not ok:
+            return dict(status='error', rev=local0, message=err[:300])
+        short = full[:7]
+        _write(os.path.join(PI_DIR, 'VERSION'), short)
+        env = dict(os.environ)
+        env['CRYPTOCHART_REV'] = short
+        _refresh_service(env=env)
+        return dict(status='rolled_back', rev=short, from_rev=local0,
+                    message=f'برگشت به {short} (از {local0}) — ماژول ری‌استارت می‌شود')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 class UpdateReporter:
     """گزارش نتیجهٔ آپدیت به سرور — مشابه WifiReporter."""
 
     def __init__(self, base_url):
         self.base = base_url.rstrip('/')
 
-    def report(self, status='', message='', rev=''):
+    def report(self, status='', message='', rev='', from_rev=''):
         body = json.dumps({
             'action': 'report',
             'status': status[:20],
             'message': message[:300],
             'rev': rev[:16],
+            'from': from_rev[:16],
         }).encode('utf-8')
         req = urllib.request.Request(
             f'{self.base}/index.php?api=update', data=body, method='POST',
@@ -543,18 +629,22 @@ def run_cmd(cmd, reporter, age_s=120):
     """
     action = str((cmd or {}).get('cmd') or '').strip()
     ts = float((cmd or {}).get('ts') or 0)
-    if not action or action not in ('check', 'install') or not ts:
+    if not action or action not in ('check', 'install', 'rollback') or not ts:
         return None, None
     if ts < (time.time() - age_s):
         return None, None   # فرمان قدیمی — نادیده بگیر
-    run = check if action == 'check' else install
     try:
-        res = run()
+        if action == 'check':
+            res = check()
+        elif action == 'rollback':
+            res = rollback(cmd.get('ref'))
+        else:
+            res = install()
     except Exception as e:
         res = dict(status='error', message=f'{type(e).__name__}: {e}'[:300], rev=git_rev())
     try:
         reporter.report(status=res.get('status', ''), message=res.get('message', ''),
-                        rev=res.get('rev', ''))
+                        rev=res.get('rev', ''), from_rev=res.get('from_rev', ''))
     except Exception:
         pass
     return action, res

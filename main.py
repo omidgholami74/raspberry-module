@@ -17,11 +17,13 @@ import random
 import signal
 import socket
 import sys
+import threading
 import time
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 
 from chart import ChartRenderer, Screen
 from wifi import scan as wifi_scan, current as wifi_current, connect as wifi_connect, WifiReporter
@@ -70,10 +72,39 @@ RETRY_BASE = 2          # خطاهای کوتاه سریع جبران شوند (
 RETRY_MAX = 15
 PANE_BUDGET = 12        # سقف زمان فچ پنل‌های چندچارت در هر سیکل (ثانیه)
 LOCAL_UI_PORT = 8080    # صفحهٔ محلی روی هات‌اسپات (http://10.42.0.1:8080)
+HEARTBEAT_EVERY = 5     # ثانیه — ضربان مستقل از poll/چارت؛ وب‌اپ همیشه «آنلاین» ببیند
+HEARTBEAT_WIFI_EVERY = 30
+IRAN_TZ_OFFSET = 3 * 3600 + 1800   # Asia/Tehran = UTC+03:30 (بدونdst)
+
+# حلقهٔ خطاهای ماژول — در هر ضربان به سرور می‌رود تا در پنل باگ‌ها دیده شود
+_ERRORS = deque(maxlen=12)
+_ERRORS_LOCK = threading.Lock()
+
+
+def record_error(source, msg, level='error'):
+    """خطای ماژول را نگه می‌دارد؛ تکراری‌های ۴۵ ثانیه‌ای یکی می‌شوند."""
+    msg = ' '.join(str(msg).split())[:200]
+    if not msg:
+        return
+    now = time.time()
+    with _ERRORS_LOCK:
+        for e in reversed(_ERRORS):
+            if e['source'] == source and e['msg'] == msg and now - e['ts'] < 45:
+                e['ts'] = now
+                e['count'] = int(e.get('count') or 1) + 1
+                return
+        _ERRORS.append({'ts': now, 'source': str(source), 'level': str(level),
+                        'msg': msg, 'count': 1})
+
+
+def errors_snapshot():
+    with _ERRORS_LOCK:
+        return [dict(e) for e in _ERRORS]
 
 
 def log(msg):
-    print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
+    clock = time.strftime('%H:%M:%S', time.gmtime(time.time() + IRAN_TZ_OFFSET))
+    print(f'[{clock}] {msg}', flush=True)
 
 
 class ApiClient:
@@ -103,31 +134,84 @@ class ApiClient:
         return self._fetch(f'{self.base}/index.php?api=health', timeout=10)
 
     def poll(self, version):
-        url = f'{self.base}/index.php?api=poll&v={version}'
+        # light=1: سرور فقط کانفیگ/فرمان می‌دهد — بدون فچ سنگین بازار
+        url = f'{self.base}/index.php?api=poll&v={version}&light=1'
         data = self._fetch(url, timeout=POLL_WAIT)
         if not isinstance(data, dict) or 'config' not in data:
             # سرور جواب داد ولی این API ما نیست (مثلاً صفحهٔ پارکینگ یا ریدایرکت)
             raise ValueError(f'پاسخ نامعتبر از {url} — آدرس API اشتباه است؟')
         return data
 
+    def ping(self, payload=None):
+        """ضربان سبک — فقط چند صد بایت؛ در ترد جداگانه صدا زده می‌شود."""
+        body = json.dumps(payload or {}, ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(
+            f'{self.base}/index.php?api=ping', data=body, method='POST',
+            headers={'User-Agent': USER_AGENT, 'Accept': 'application/json',
+                     'Content-Type': 'application/json', 'Connection': 'close'})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            raw = r.read().decode('utf-8', 'replace') or '{}'
+        j = json.loads(raw)
+        return j if isinstance(j, dict) else {}
+
+    def snapshot(self, symbol, interval, limit=90, r_from=0, r_to=0):
+        """پشتیبان: وقتی منبع محلی جواب نداد، کندل از خود سرور."""
+        q = urllib.parse.urlencode({'api': 'snapshot', 'symbol': symbol,
+                                    'interval': interval})
+        data = self._fetch(f'{self.base}/index.php?{q}', timeout=12)
+        return data if isinstance(data, dict) else {}
+
     def feed(self):
         url = f'{self.base}/index.php?api=feed'
         return self._fetch(url, timeout=15)
 
 
-def wait_for_network(deadline_s=120):
-    """صبر تا بالا آمدن لینک شبکه (وای‌فای یا اترنت) بعد از بوت."""
+def wait_for_network(deadline_s=120, hosts=()):
+    """صبر تا بالا آمدن لینک شبکه (وای‌فای یا اترنت) بعد از بوت.
+    هدف‌ها: هاست خود سرور (اگر داده شود) + چند DNS عمومی؛ برخی شبکه‌ها
+    1.1.1.1 را می‌بندند ولی سرور در دسترس است."""
     log('waiting for network...')
+    targets = [(str(h), 443) for h in hosts if h]
+    targets += [('1.1.1.1', 53), ('8.8.8.8', 53), ('9.9.9.9', 53)]
     start = time.time()
     while time.time() - start < deadline_s:
-        try:
-            socket.create_connection(('1.1.1.1', 53), timeout=2).close()
-            log('network is up')
-            return True
-        except OSError:
-            time.sleep(2)
+        for host, port in targets:
+            try:
+                socket.create_connection((host, port), timeout=2).close()
+                log('network is up')
+                return True
+            except OSError:
+                continue
+        time.sleep(2)
     log('network timeout — continuing anyway')
     return False
+
+
+def build_heartbeat(info):
+    """بستهٔ ضربان: نسخه، وای‌فای، هات‌اسپات و آخرین خطاهای ماژول."""
+    mod = info.get('module') or {}
+    started = float(info.get('started') or time.time())
+    return {
+        'module': {
+            'rev': str(info.get('rev') or ''),
+            'version': str(mod.get('version') or info.get('version') or ''),
+            'uptime': int(max(0, time.time() - started)),
+        },
+        'wifi': info.get('wifi') or {},
+        'hotspot': info.get('hotspot') or {},
+        'errors': errors_snapshot()[-6:],
+    }
+
+
+def _heartbeat_loop(api, stop_evt, info):
+    """ضربان مستقل از حلقهٔ چارت: هر باگ/کندی فید یا رندر، اتصال را قطع نمی‌کند."""
+    while not stop_evt.is_set():
+        try:
+            if hasattr(api, 'ping'):
+                api.ping(build_heartbeat(info))
+        except Exception:
+            pass
+        stop_evt.wait(HEARTBEAT_EVERY)
 
 
 def validate_config(cfg):
@@ -138,6 +222,20 @@ def validate_config(cfg):
         if not isinstance(cfg.get(k), str) or not cfg.get(k):
             return False
     return True
+
+
+def module_ip_now():
+    """IP فعلی ماژول برای نمایش روی LCD: وای‌فای خانه، وگرنه هات‌اسپات."""
+    try:
+        _s, ip = wifi_current()
+        if ip:
+            return ip
+    except Exception:
+        pass
+    try:
+        return str((hotspot_summary() or {}).get('ip') or '')
+    except Exception:
+        return ''
 
 
 def hotspot_summary():
@@ -159,10 +257,13 @@ def apply_hotspot(cfg, state):
         if isinstance(cfg, dict) and cfg:
             ok = hotspot.apply(cfg)
             if not ok:
-                log(f'hotspot apply failed: {hotspot_summary().get("error", "")}')
+                err = hotspot_summary().get('error', '')
+                log(f'hotspot apply failed: {err}')
+                record_error('hotspot', f'apply failed: {err}')
         state['hotspot'] = hotspot_summary()
     except Exception as e:
         log(f'hotspot error: {e}')
+        record_error('hotspot', f'{type(e).__name__}: {e}')
 
 
 def handle_wifi_cmd(cmd, reporter):
@@ -179,6 +280,8 @@ def handle_wifi_cmd(cmd, reporter):
         ssid = str(cmd.get('ssid', ''))
         ok, info = wifi_connect(ssid, str(cmd.get('pass', '')))
         log(f'wifi connect {ssid}: {"ok" if ok else info}')
+        if not ok:
+            record_error('wifi', f'connect {ssid}: {info}')
         reporter.report(status='connected' if ok else 'error',
                         connected=ssid if ok else '', ip=info if ok else '',
                         error='' if ok else info,
@@ -253,6 +356,7 @@ def main():
 
     api = ApiClient(args.url)
     wifi_reporter = WifiReporter(args.url)
+    api_host = urllib.parse.urlparse(args.url).hostname or ''
     if MARKET_IMPORT_ERROR:
         log(f'market.py load failed — server data only: {MARKET_IMPORT_ERROR}')
     if UPDATER_IMPORT_ERROR:
@@ -273,6 +377,7 @@ def main():
         sys.exit(1)
 
     renderer = ChartRenderer(screen, rotate=args.rotate)
+    renderer.module_ip = module_ip_now()
     renderer.boot_splash()
     log(f'screen {screen.W}x{screen.H} @ {screen.bpp}bpp (logical {renderer.W}x{renderer.H})')
 
@@ -295,6 +400,7 @@ def main():
     last_candles = None
     last_price = None
     last_panes = {}         # کندل‌های سالم هر پنل: 'ETH:15m' → candles
+    last_overlay = None     # آخرین کندل سالم نمودار دوم (مقایسه‌ای)
 
     def next_wait():
         """تأخیر تلاش مجدد با jitter — خطاهای کوتاه سریع جبران می‌شوند."""
@@ -324,7 +430,7 @@ def main():
                 except Exception:
                     pass
 
-    wait_for_network()
+    wait_for_network(hosts=[api_host])
 
     # ---------- هات‌اسپات + صفحهٔ محلی ----------
     # اول از کانفیگ ذخیره‌شدهٔ قبلی بالا می‌آید (حتی بدون اینترنت/سرور)، تا
@@ -341,6 +447,27 @@ def main():
         except Exception as e:
             log(f'hotspot ensure failed: {e}')
     hs_state['hotspot'] = hotspot_summary()
+    renderer.module_ip = module_ip_now()   # اگر هات‌اسپات بالا آمد، IP آن دیده شود
+    hb_info = {
+        'rev': updater.git_rev() if updater else '',
+        'version': '',
+        'started': time.time(),
+        'wifi': {},
+        'hotspot': hs_state['hotspot'],
+        'module': {},
+    }
+    try:
+        _ssid0, _ip0 = wifi_current()
+        hb_info['wifi'] = {'connected': _ssid0 or '', 'ip': _ip0 or ''}
+    except Exception:
+        pass
+    hb_stop = threading.Event()
+    try:
+        threading.Thread(target=_heartbeat_loop, args=(api, hb_stop, hb_info),
+                         name='heartbeat', daemon=True).start()
+    except Exception as e:
+        log(f'heartbeat off: {e}')
+    _last_wifi_hb = time.time()
     if LOCAL_UI_IMPORT_ERROR:
         log(f'local ui load failed — off: {LOCAL_UI_IMPORT_ERROR}')
     if localui:
@@ -358,6 +485,7 @@ def main():
         log(f'server ok — config v{version}')
     except Exception as e:
         log(f'health check failed: {e}')
+        record_error('server', f'health: {e}')
         offline_notice()
 
     while running:
@@ -371,13 +499,16 @@ def main():
             cfg = data.get('config') or {}
             if not validate_config(cfg):
                 log('bad config from server — skipping frame')
+                record_error('server', 'bad config from server')
                 time.sleep(5)
                 continue
 
             if data.get('changed'):
                 log(f"config changed → v{cfg.get('version')} "
                     f"({cfg.get('symbol')} {cfg.get('interval')} {cfg.get('chartType')})")
-                version = int(cfg.get('version', version))
+            cv = int(cfg.get('version') or 0)
+            if cv and cv != version:
+                version = cv
 
             # ---- کلید BrsApi از کانفیگ سرور (خواندن API کاملاً روی ماژول) ----
             bkey = (data.get('apiKeys') or {}).get('brs') or ''
@@ -391,6 +522,17 @@ def main():
             # ---- هات‌اسپات: SSID/رمز/روشن-خاموش از وب‌اپ (api=config) ----
             apply_hotspot(data.get('hotspot'), hs_state)
             hs_state['version'] = str(cfg.get('moduleRev') or hs_state.get('version') or '')
+            hb_info['hotspot'] = hs_state.get('hotspot') or {}
+            hb_info['version'] = str(cfg.get('version') or '')
+            hb_info['module'] = {'version': str(cfg.get('version') or '')}
+            if time.time() - _last_wifi_hb >= HEARTBEAT_WIFI_EVERY:
+                _last_wifi_hb = time.time()
+                try:
+                    _hs, _hip = wifi_current()
+                    hb_info['wifi'] = {'connected': _hs or '', 'ip': _hip or ''}
+                    renderer.module_ip = (_hip or module_ip_now())
+                except Exception:
+                    pass
 
             # ---- دادهٔ بازار: کاملاً مستقیم از ماژول ----
             # کریپتو → نوبیتکس | بازار ایران → tgju (یا BrsApi اگر انتخاب شده)؛
@@ -400,13 +542,28 @@ def main():
             r_from = int(cfg.get('rangeFrom') or 0)
             r_to = int(cfg.get('rangeTo') or 0)
             frame_key = (str(cfg.get('symbol')), str(cfg.get('interval')), r_from, r_to)
-            candles, source = unpack_feed(
-                market.feed(cfg.get('symbol'), cfg.get('interval', '15m'),
-                            limit, r_from, r_to))
+            try:
+                candles, source = unpack_feed(
+                    market.feed(cfg.get('symbol'), cfg.get('interval', '15m'),
+                                limit, r_from, r_to))
+            except Exception as e:
+                candles, source = None, ''
+                log(f'market feed error: {type(e).__name__}: {e}')
+                record_error('market', f'feed: {type(e).__name__}: {e}')
             stale_frame = bool(data.get('stale'))
             if candles is None:
                 candles = data.get('candles') or []
                 source = 'server'
+                # پاسخ سبک سرور کندل ندارد؛ اگر منبع محلی جواب نداد از snapshot سرور بگیر
+                if not candles and hasattr(api, 'snapshot'):
+                    try:
+                        sj = api.snapshot(cfg.get('symbol'), cfg.get('interval', '15m'),
+                                          limit, r_from, r_to)
+                        candles = sj.get('candles') or []
+                        if candles:
+                            source = 'server'
+                    except Exception as e:
+                        record_error('server', f'snapshot fallback: {e}')
             if not candles and last_candles and frame_key == last_key:
                 # منبع لحظه‌ای قطع شد ولی آخرین کندل‌های سالم را داریم →
                 # چارت روی صفحه می‌ماند (فقط نشانگر قرمز می‌شود)
@@ -418,14 +575,28 @@ def main():
                     f'{cfg.get("symbol")} {cfg.get("interval")})')
                 last_source = source
 
-            price, _src = build_price(market, cfg.get('symbol'),
-                                      data.get('price'), data.get('iranInfo'))
+            try:
+                price, _src = build_price(market, cfg.get('symbol'),
+                                          data.get('price'), data.get('iranInfo'))
+            except Exception as e:
+                log(f'price error: {type(e).__name__}: {e}')
+                record_error('market', f'price: {type(e).__name__}: {e}')
+                price = dict(last_price or {'price': 0.0, 'changePct': 0.0})
             if not float(price.get('price') or 0) and last_price:
                 price = dict(last_price)      # قیمت آخرین فریم سالم بماند
                 stale_frame = True
 
+            layout = cfg.get('layout', 'single')
             panes = data.get('panes') or {}
-            if panes and cfg.get('layout', 'single') != 'single':
+            if layout != 'single' and not panes:
+                # پاسخ سبک سرور: پنل‌ها را از کانفیگ بساز تا ماژول خودش فچ کند
+                count = 4 if layout == 'quad' else 2
+                for p in (cfg.get('panes') or [])[:count]:
+                    if isinstance(p, dict) and p.get('symbol'):
+                        k = str(p['symbol']) + ':' + str(p.get('interval') or '15m')
+                        panes[k] = {'candles': [],
+                                    'price': {'price': 0.0, 'changePct': 0.0}}
+            if panes and layout != 'single':
                 # چهار پنل × منابع کند اینترنتی می‌توانست تا ۴۰ ثانیه سیکل را
                 # عقب بیندازد و poll بعدی دیر شود (وب‌اپ «آفلاین» می‌دید).
                 # پس پنل‌ها بودجه دارند: هرچه نرسید، کندل‌های سالم قبلی‌اش می‌ماند.
@@ -442,8 +613,12 @@ def main():
                     # بازهٔ تاریخی و بازهٔ قیمتی هر پنل مستقل است
                     pf_from = int(pf.get('rangeFrom') or 0)
                     pf_to = int(pf.get('rangeTo') or 0)
-                    nc, _src = unpack_feed(market.feed(psym, piv, min(60, limit),
-                                                       pf_from, pf_to))
+                    try:
+                        nc, _src = unpack_feed(market.feed(psym, piv, min(60, limit),
+                                                           pf_from, pf_to))
+                    except Exception as e:
+                        nc = None
+                        record_error('market', f'pane {psym}: {type(e).__name__}: {e}')
                     if nc is not None:
                         pf['candles'] = nc
                         if nc:
@@ -451,24 +626,60 @@ def main():
                     elif last_panes.get(key):
                         pf['candles'] = last_panes[key]   # پنل خالی نپرد
                         pf['stale'] = True
-                    pq = market.quote(psym)
+                    try:
+                        pq = market.quote(psym)
+                    except Exception:
+                        pq = None
                     if pq:
                         pf['price'] = {'price': pq['price'],
                                        'changePct': pq['changePct']}
 
-            renderer.render(candles, cfg, price, server_ok=not stale_frame,
-                            ts=int(data.get('serverTime') or time.time()),
-                            panes=panes)
-            have_frame = True
-            last_ok = time.time()
-            last_key = frame_key
-            if candles:
-                last_candles = candles
-            if float(price.get('price') or 0):
-                last_price = price
-            for key, pf in panes.items():
-                if pf.get('candles'):
-                    last_panes[key] = pf['candles']
+            # ---- نمودار دوم روی همان چارت (مقایسه‌ای؛ مثل تتر و دلار) ----
+            overlay = None
+            ov = cfg.get('overlay') or {}
+            if layout == 'single' and isinstance(ov, dict) and ov.get('enabled') \
+                    and ov.get('symbol') \
+                    and str(ov.get('symbol')).upper() != str(cfg.get('symbol') or '').upper():
+                osym = str(ov.get('symbol'))
+                oiv = str(ov.get('interval') or cfg.get('interval') or '15m')
+                oc = None
+                try:
+                    oc, _osrc = unpack_feed(market.feed(osym, oiv, min(120, limit), 0, 0))
+                except Exception as e:
+                    record_error('market', f'overlay {osym}: {type(e).__name__}: {e}')
+                if oc is None and last_overlay and last_overlay.get('symbol') == osym:
+                    oc = last_overlay.get('candles')
+                if oc:
+                    last_overlay = {'symbol': osym, 'candles': oc}
+                    overlay = {'symbol': osym, 'candles': oc}
+
+            render_ok = True
+            try:
+                renderer.render(candles, cfg, price, server_ok=not stale_frame,
+                                ts=int(data.get('serverTime') or time.time()),
+                                panes=panes, overlay=overlay)
+            except Exception as e:
+                render_ok = False
+                log(f'render error: {type(e).__name__}: {e}')
+                record_error('render', f'{type(e).__name__}: {e}')
+                try:
+                    if have_frame:
+                        renderer.status(False, 'render')
+                    else:
+                        renderer.error(f'{type(e).__name__}: {e}'[:80])
+                except Exception:
+                    pass
+            if render_ok:
+                have_frame = True
+                last_ok = time.time()
+                last_key = frame_key
+                if candles:
+                    last_candles = candles
+                if float(price.get('price') or 0):
+                    last_price = price
+                for key, pf in panes.items():
+                    if pf.get('candles'):
+                        last_panes[key] = pf['candles']
 
             # فرمان وای‌فای در انتظار؟
             cmd = data.get('wifiCmd') or {}
@@ -478,6 +689,7 @@ def main():
                     # بعد از اتصال جدید، poll بعدی با شبکهٔ تازه ادامه می‌یابد
                 except Exception as e:
                     log(f'wifi error: {e}')
+                    record_error('wifi', f'{type(e).__name__}: {e}')
                     try:
                         wifi_reporter.report(status='error', error=str(e)[:200])
                     except Exception:
@@ -493,20 +705,25 @@ def main():
                 if not updater:
                     log('update ignored — updater.py نصب/سالم نیست')
                     continue
+                res = {}
                 try:
                     _ran, res = updater.run_cmd(ucmd, update_reporter)
-                    log(f'update {act}: {(res or {}).get("status")} — {(res or {}).get("message", "")[:120]}')
+                    res = res or {}
+                    log(f'update {act}: {res.get("status")} — {res.get("message", "")[:120]}')
                 except Exception as e:
                     log(f'update error: {e}')
+                    record_error('updater', f'{act}: {type(e).__name__}: {e}')
                     try:
                         update_reporter.report(status='error', message=f'{type(e).__name__}: {e}'[:300],
                                                rev=updater.git_rev())
                     except Exception:
                         pass
-                if act == 'install':
+                if (res or {}).get('status') == 'error':
+                    record_error('updater', f'{act}: {(res or {}).get("message", "")[:160]}')
+                if act in ('install', 'rollback'):
                     # install.sh سرویس را ری‌استارت می‌کند؛ اگر به اینجا رسیدیم
                     # یعنی ری‌استارت انجام نشده — خودمان خارج می‌شویم تا systemd بکشد بالا
-                    log('update install done — exiting for service restart')
+                    log(f'update {act} done — exiting for service restart')
                     break
 
             # فاصلهٔ کوتاه بین دو poll — مصرف CPU نزدیک صفر
@@ -526,6 +743,7 @@ def main():
             if code in (401, 403, 404):
                 hint = 'آدرس API اشتباه است یا سرور اجازهٔ دسترسی نمی‌دهد'
                 log(f'HTTP {code} from {api.base} — {hint} — retry in {int(wait_s)}s')
+                record_error('server', f'HTTP {code} from {api.base} — {hint}')
                 have_frame = False
                 try:
                     renderer.config_error(code, hint, url=api.base,
@@ -534,6 +752,7 @@ def main():
                     pass
             else:
                 log(f'HTTP {code} from {api.base} — خطای سمت سرور — retry in {int(wait_s)}s')
+                record_error('server', f'HTTP {code} from {api.base}')
                 offline_notice(f'HTTP {code}')
             pause(wait_s)
         except Exception as e:
@@ -541,18 +760,27 @@ def main():
             retry += 1
             if isinstance(e, NET_ERRORS):
                 log(f'network error: {e} — retry in {int(wait_s)}s')
+                record_error('network', f'{type(e).__name__}: {e}')
                 offline_notice()
             else:
                 # خطای منطقی/رندر است نه شبکه — نباید صفحه را «آفلاین» نشان دهد
                 traceback.print_exc()
                 log(f'ERROR (not network): {type(e).__name__}: {e} — retry in {int(wait_s)}s')
+                record_error('module', f'{type(e).__name__}: {e}')
                 try:
-                    renderer.error(f'{type(e).__name__}: {e}'[:80], retry_in=int(wait_s))
-                    have_frame = False
+                    if have_frame:
+                        renderer.status(False, 'bug')
+                    else:
+                        renderer.error(f'{type(e).__name__}: {e}'[:80], retry_in=int(wait_s))
+                        have_frame = False
                 except Exception:
                     pass
             pause(wait_s)
 
+    try:
+        hb_stop.set()
+    except Exception:
+        pass
     renderer.sc.close()
     log('bye')
 
