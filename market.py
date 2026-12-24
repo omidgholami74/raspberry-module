@@ -26,6 +26,16 @@ import time
 import urllib.parse
 import urllib.request
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """ریدایرکت را رد می‌کند تا پاسخ ۳xx سریع خطا شود، نه دانلود بی‌پایان."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
 try:
     import tgju
 except Exception as _e:      # فایل نبود/نیمه‌آپدیت → بازار ایران از دادهٔ سرور
@@ -254,7 +264,9 @@ class MarketFeed:
             'Accept': 'application/json',
             'Connection': 'close',
         })
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        # ریدایرکت را خطا می‌گیریم (BrsApi با کلید منقضی به فایل ۲ گیگابایتی
+        # ریدایرکت می‌کرد و دانلود بی‌پایان کل حلقهٔ چارت را قفل می‌کرد).
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as r:
             return json.loads(r.read().decode('utf-8'))
 
     def _get(self, key, ttl, fn):
