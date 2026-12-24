@@ -273,6 +273,107 @@ def trend_lines_for(cfg, sym):
     return [ln for ln in lines if isinstance(ln, dict)]
 
 
+# ---------------- نمودار دوم مقایسه‌ای (هم‌ترازی مشترک وب/ماژول) ----------------
+def overlay_valid_points(overlay):
+    """کندل‌های سالم نمودار دوم → [(t, close)] صعودی."""
+    if not isinstance(overlay, dict):
+        return []
+    out = []
+    for c in (overlay.get('candles') or []):
+        try:
+            t = int(c.get('t') or 0)
+            v = float(c.get('c') or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if t > 0 and v > 0:
+            out.append((t, v))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def overlay_trim_main(candles, overlay):
+    """چارت اصلی را از اولین کندل مشترک با نمودار دوم شروع کن (اگر ≥۲ بماند)."""
+    pts = overlay_valid_points(overlay)
+    if not pts or not candles:
+        return candles
+    o_start = pts[0][0]
+    try:
+        m_start = int(candles[0].get('t') or 0)
+    except (TypeError, ValueError, AttributeError):
+        m_start = 0
+    if o_start > m_start:
+        trimmed = []
+        for c in candles:
+            try:
+                if int(c.get('t') or 0) >= o_start:
+                    trimmed.append(c)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        if len(trimmed) >= 2:
+            return trimmed
+    return candles
+
+
+def overlay_points(candles, overlay):
+    """نقاط نمودار دوم نرمال‌شده روی اسکیل قیمت چارت اصلی.
+    خروجی: ([(index, value)], آخرین_close_نمودار_دوم). هر دو خط از اولین کندل
+    مشترک از یک نقطه شروع می‌شوند و تا آخرین کندل چارت اصلی ادامه دارند."""
+    pts = overlay_valid_points(overlay)
+    if not pts or not candles or len(candles) < 2:
+        return [], (pts[-1][1] if pts else 0.0)
+    last_px = pts[-1][1]
+    start_t = pts[0][0]
+    base_i = None
+    for i, c in enumerate(candles):
+        try:
+            ct = int(c.get('t') or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if ct >= start_t:
+            base_i = i
+            break
+    if base_i is None:
+        return [], last_px
+    try:
+        mb = float(candles[base_i].get('c') or 0)
+        base_t = int(candles[base_i].get('t') or 0)
+    except (TypeError, ValueError, AttributeError):
+        return [], last_px
+    if mb <= 0:
+        return [], last_px
+    j = 0
+    while j + 1 < len(pts) and pts[j + 1][0] <= base_t:
+        j += 1
+    o0 = pts[j][1]
+    if o0 <= 0:
+        return [], last_px
+    ratio = mb / o0
+    out = []
+    cur = o0
+    for i in range(base_i, len(candles)):
+        try:
+            t = int(candles[i].get('t') or 0)
+        except (TypeError, ValueError, AttributeError):
+            t = 0
+        while j + 1 < len(pts) and pts[j + 1][0] <= t:
+            j += 1
+            cur = pts[j][1]
+        out.append((i, cur * ratio))
+    return out, last_px
+
+
+def overlay_last_price(overlay, fallback=0.0):
+    """قیمت لحظه‌ای نمودار دوم (از قیمت زنده؛ وگرنه آخرین بستن)."""
+    p = overlay.get('price') if isinstance(overlay, dict) else None
+    if isinstance(p, dict):
+        p = p.get('price')
+    try:
+        v = float(p or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    return v if v > 0 else fallback
+
+
 # ---------------- تاریخ شمسی (پورت jalaali-js — هم‌قرارداد با بک‌اند) ----------------
 def tdiv(a: int, b: int) -> int:
     """تقسیم صحیح با گرد کردن به سمت صفر (سازگار با tdiv بک‌اند)."""
@@ -673,6 +774,15 @@ class ChartRenderer:
         closes = [c['c'] for c in candles]
         lo = min(c['l'] for c in candles)
         hi = max(c['h'] for c in candles)
+        # نمودار دوم: از اولین کندل مشترک نرمال می‌شود و در اسکیل هم دیده می‌شود
+        # (تا خط نمودار دوم از بالا/پایین بریده نشود).
+        ov_pts = []
+        if isinstance(overlay, dict):
+            ov_pts, _ov_last = overlay_points(candles, overlay)
+            if ov_pts:
+                ov_vals = [v for _i, v in ov_pts]
+                lo = min(lo, min(ov_vals))
+                hi = max(hi, max(ov_vals))
 
         ip = ind_params or {}
         ser = {}
@@ -790,7 +900,8 @@ class ChartRenderer:
         # (خطای نمودار دوم نباید رسم خطوط کاربر/قیمت را متوقف کند)
         if overlay:
             try:
-                self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0)
+                self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0,
+                                           pts_norm=ov_pts)
             except Exception:
                 pass
 
@@ -1210,85 +1321,68 @@ class ChartRenderer:
                     ind_params=ipn,
                     fonts=fs,
                     price_scale=getattr(self, '_price_scale', 1.0),
-                    x_cal=cfg.get('xAxisCal') or 'jalali')
+                    x_cal=cfg.get('xAxisCal') or 'jalali',
+                    overlay=feed.get('overlay') or None)
 
     # ---------- نمودار دوم مقایسه‌ای روی همان چارت ----------
-    def _draw_overlay_compare(self, overlay, candles, y_of, px0, cx1, y0, y_bot, slot, cx0):
-        """نمودار دوم را با درصد تغییر نسبت به اولین کندل روی اسکیل چارت اصلی می‌کشد.
+    def _draw_overlay_compare(self, overlay, candles, y_of, px0, cx1, y0, y_bot, slot, cx0,
+                              pts_norm=None):
+        """نمودار دوم را از اولین کندل مشترک (نرمال‌شده) روی اسکیل چارت اصلی می‌کشد.
         مثل مقایسهٔ تتر و دلار: هر دو از یک نقطه شروع می‌شوند و حرکتشان دیده می‌شود."""
         if not isinstance(overlay, dict):
             return
-        oc = overlay.get('candles') or []
         sym = str(overlay.get('symbol') or '')
-        if len(oc) < 1 or len(candles) < 2 or not sym:
+        if len(candles) < 2 or not sym:
             return
-        series = []
-        for c in oc:
-            try:
-                t = int(c.get('t') or 0)
-                v = float(c.get('c') or 0)
-            except (TypeError, ValueError, AttributeError):
-                continue
-            if v > 0:
-                series.append((t, v))
-        series.sort(key=lambda x: x[0])
-        if len(series) < 1:
+        pts = pts_norm
+        if pts is None:
+            pts, _last = overlay_points(candles, overlay)
+        if len(pts) < 2:
             return
-        # نمودار دوم از اولین کندل مشترک دو سری رسم می‌شود؛ نسبت مقیاس هم از
-        # مقدار نمودار دوم در همان لحظه گرفته می‌شود (حتی اگر تاریخچهٔ نمودار
-        # دوم قدیمی‌تر باشد) تا خط درست روی چارت اصلی بنشیند.
-        start_t = series[0][0]
-        base_i = None
-        for i, c in enumerate(candles):
-            try:
-                if int(c.get('t') or 0) >= start_t:
-                    base_i = i
-                    break
-            except (TypeError, ValueError):
-                continue
-        if base_i is None:
-            return
-        try:
-            base_t = int(candles[base_i].get('t') or 0)
-            mb = float(candles[base_i].get('c') or 0)
-        except (TypeError, ValueError):
-            return
-        if mb <= 0:
-            return
-        j = 0
-        while j + 1 < len(series) and series[j + 1][0] <= base_t:
-            j += 1
-        o0 = series[j][1]
-        if o0 <= 0:
-            return
-        ratio = mb / o0
-        pts = []
-        cur = o0
-        for i in range(base_i, len(candles)):
-            c = candles[i]
-            try:
-                t = int(c.get('t') or 0)
-            except (TypeError, ValueError):
-                t = 0
-            while j + 1 < len(series) and series[j + 1][0] <= t:
-                j += 1
-                cur = series[j][1]
-            yy = int(max(y0, min(y_bot - 1, y_of(cur * ratio))))
-            pts.append((int(cx0 + i * slot), yy))
-        if len(pts) >= 2:
+        xy = [(int(cx0 + i * slot), int(max(y0, min(y_bot - 1, y_of(v))))) for i, v in pts]
+        if len(xy) >= 2:
             color = (180, 120, 255)
-            self._polyline(pts, color, 1)
-            lab = sym.upper()[:12]
-            size = 9
-            try:
-                w = int(self.d.textlength(lab, font=self.fonts.get(size, True)))
-            except Exception:
-                w = len(lab) * 6
-            tx = max(px0 + 4, int(cx1 - w - 6))
-            ty = max(y0 + 10, y_bot - 8)
-            self.d.rectangle([tx - 2, ty - 8, tx + w + 2, ty + 8], fill=self.theme['bg'])
-            self._text((tx, ty), lab, size, color, True, 'lm')
+            self._polyline(xy, color, 1)
+            # نقطهٔ انتهایی نمودار دوم
+            ex, ey = xy[-1]
+            self.d.ellipse([ex - 2, ey - 2, ex + 2, ey + 2], fill=color)
         self._mark((px0, y0, cx1, y_bot))
+
+    # ---------- راهنمای دو قیمت روی چارت (حالت تکی با نمودار دوم) ----------
+    def _draw_overlay_legend(self, rect, cfg, price, chg, overlay):
+        if not isinstance(overlay, dict):
+            return
+        pts = overlay_valid_points(overlay)
+        if not pts:
+            return
+        t = self.theme
+        x0, y0, x1, _y1 = rect
+        fs = getattr(self, '_fs', {}) or {}
+        size = max(9, int(10 * scale(None, fs.get('axis', 100))))
+        sym1 = str(cfg.get('symbol') or '').upper()[:12]
+        sym2 = str(overlay.get('symbol') or '').upper()[:12]
+        op = overlay_last_price(overlay, pts[-1][1])
+        main_col = t['up'] if (chg or 0) >= 0 else t['down']
+        ov_col = (180, 120, 255)
+        rows = []
+        if sym1 and price and price > 0:
+            rows.append((f'{sym1} {fmt_price(price)}', main_col))
+        if sym2 and op > 0:
+            rows.append((f'{sym2} {fmt_price(op)}', ov_col))
+        if not rows:
+            return
+        bg = t['tag_bg'] if self._theme_name != 'light' else t['panel']
+        ty = y0 + 34
+        for txt, col in rows:
+            try:
+                w = int(self.d.textlength(txt, font=self.fonts.get(size, True)))
+            except Exception:
+                w = len(txt) * size * 0.6
+            x = x0 + 6
+            self.d.rectangle([x - 2, ty - 8, x + w + 4, ty + 8], fill=bg)
+            self._text((x, ty), txt, size, col, True, 'lm')
+            ty += size + 7
+        self._mark((x0, y0, min(x1, x0 + 220), ty))
 
     # ---------- رندر کامل ----------
     def render(self, candles, cfg, price_info, server_ok=True, ts=None, panes=None, overlay=None):
@@ -1379,21 +1473,7 @@ class ChartRenderer:
         else:
             # نمودار دوم: چارت اصلی را از اولین کندل مشترک شروع کن تا هر دو خط
             # از یک نقطه آغاز شوند و تمام عرض چارت را بپوشانند (مثل تتر/دلار).
-            if isinstance(overlay, dict):
-                try:
-                    oc_all = overlay.get('candles') or []
-                    ot = [int(c.get('t') or 0) for c in oc_all
-                          if isinstance(c, dict) and float(c.get('c') or 0) > 0]
-                    o_start = min(ot) if ot else 0
-                    if o_start > 0 and candles:
-                        m_start = int(candles[0].get('t') or 0)
-                        if o_start > m_start:
-                            trimmed = [c for c in candles
-                                       if int(c.get('t') or 0) >= o_start]
-                            if len(trimmed) >= 2:
-                                candles = trimmed
-                except Exception:
-                    pass
+            candles = overlay_trim_main(candles, overlay)
             data = candles if cfg.get('chartType') != 'heikin' else heikin_ashi(candles)
 
             prev_close = candles[-2]['c'] if len(candles) >= 2 else None
@@ -1414,6 +1494,8 @@ class ChartRenderer:
                              overlay=(overlay if isinstance(overlay, dict) else None))
             # نماد + تایم‌فریم روی خود چارت (حالت تکی) — به‌جای هدر
             self._draw_chart_title(price_rect, cfg)
+            if isinstance(overlay, dict) and overlay:
+                self._draw_overlay_legend(price_rect, cfg, price, chg, overlay)
             if alert:
                 self._draw_alert(price_rect, price, mvals[0], mvals[-1])
             if price > 0 and cfg.get('priceStyle', 'chart') != 'header':

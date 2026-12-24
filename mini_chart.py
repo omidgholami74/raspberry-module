@@ -22,13 +22,15 @@ class MiniChart:
     def draw(self, rect, candles, symbol, interval, chart_type, price, change_pct, stale,
              alert=False, mark_from=0.0, mark_to=0.0, mark_color='', marks_list=None,
              trend_lines=None, pane_ind=None, ind_params=None, fonts=None,
-             price_scale=1.0, x_cal='jalali'):
+             price_scale=1.0, x_cal='jalali', overlay=None):
         d = self.r.d
         t = self.r.theme
         x0, y0, x1, y1 = rect
         pad = 6
         # ایمپورت تنبل (مانند fmt_price) تا حلقهٔ ایمپورت ایجاد نشود
-        from chart import alert_phase, axis_gap, hex_to_rgb, iran_clock, scale
+        from chart import (alert_phase, axis_gap, hex_to_rgb, iran_clock, scale,
+                           overlay_trim_main, overlay_points, overlay_valid_points,
+                           overlay_last_price)
         fonts = fonts or {}
         pane_ind = pane_ind or {}
 
@@ -47,8 +49,18 @@ class MiniChart:
             self.r._mark(rect)
             return
 
+        # نمودار دوم همین پنل: هم‌ترازی مشترک با چارت اصلی (مثل حالت تکی)
+        ov_pts, ov_last = [], 0.0
+        if overlay:
+            if overlay_valid_points(overlay):
+                candles = overlay_trim_main(candles, overlay)
+                ov_pts, ov_last = overlay_points(candles, overlay)
         closes = [c['c'] for c in candles]
         lo, hi = min(closes), max(closes)
+        if ov_pts:
+            ov_vals = [v for _i, v in ov_pts]
+            lo = min(lo, min(ov_vals))
+            hi = max(hi, max(ov_vals))
         # بازهٔ قیمتی هدف این پنل وارد اسکیل نمی‌شود (عدم اثر روی محور)
         marks = [float(m) for m in (mark_from, mark_to) if m and m > 0]
         pad_v = (hi - lo) * 0.08 or 1e-9
@@ -114,6 +126,19 @@ class MiniChart:
         chs = ('+' if change_pct >= 0 else '') + f'{change_pct:.1f}%'
         cw = d.textlength(chs, font=self.r.fonts.get(chg_size, True))
         self.r._text((x1 - pad - cw, y0 + head_h + 13), chs, chg_size, ch_col, anchor='lm')
+        # قیمت لحظه‌ای نمودار دوم با نامش (زیر هدر، سمت چپ)
+        ov_name = ''
+        if overlay and ov_pts:
+            ov_name = str((overlay or {}).get('symbol') or '').upper()[:12]
+            ov_price = overlay_last_price(overlay, ov_last)
+            ov_txt = (ov_name + ' ' + (_fp(ov_price) if ov_price > 0 else '')).strip()
+            if ov_txt:
+                ov_sz = max(8, int(9 * scale(None, fonts.get('timeframe', 100))))
+                avail_ov = max(20, inner_w - cw - 8)
+                while ov_sz > 7 and d.textlength(ov_txt, font=self.r.fonts.get(ov_sz, True)) > avail_ov:
+                    ov_sz -= 1
+                self.r._text((x0 + pad, y0 + head_h + 13), ov_txt, ov_sz,
+                             (180, 120, 255), True, 'lm')
 
         # ناحیهٔ رسم + خط بازهٔ هدف (با فونت بزرگ درصد، پلات کمی پایین‌تر شروع می‌شود)
         gx0, gy0 = x0 + pad, y0 + head_h + max(26, chg_size + 16)
@@ -185,6 +210,13 @@ class MiniChart:
                 poly = [(gx0, gy1)] + pts + [(gx1, gy1)]
                 d.polygon(poly, fill=t['bb'])  # رنگ ملایم بولینگر به‌عنوان فیل
             self.r._polyline(pts, col, 2)
+
+        # خط نمودار دوم (نرمال‌شده از اولین کندل مشترک، مثل chart.py تکی)
+        if ov_pts and len(ov_pts) >= 2:
+            ov_xy = [(int(gx0 + i * slot + slot / 2), clipY(v)) for i, v in ov_pts]
+            self.r._polyline(ov_xy, (180, 120, 255), 1)
+            ex, ey = ov_xy[-1]
+            d.ellipse([ex - 2, ey - 2, ex + 2, ey + 2], fill=(180, 120, 255))
 
         # اندیکاتورهای پنل — سه Moving Average (ma1/ma2/ma3) با پارامترهای هر پنل.
         # فرمت قدیمی (ma/ema/bbands) نادیده گرفته می‌شود؛ ma قدیمی → ma1.
@@ -264,7 +296,7 @@ class MiniChart:
             if len(pts) >= 2:
                 self.r._polyline(pts, lcol, 1)
         if alert:
-            self.r._text((x0 + pad, y0 + head_h + 13), 'ALERT', 9,
+            self.r._text((x0 + pad, (gy0 + 9) if ov_name else (y0 + head_h + 13)), 'ALERT', 9,
                          ph['edge'], True, 'lm')
 
         # محور X — نوار تاریخ/زمان پایین پنل (شمسی یا میلادی از کانفیگ)

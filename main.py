@@ -444,6 +444,7 @@ def main():
     last_prices = {}        # آخرین قیمت سالم هر نماد (هرگز با صفر جایگزین نشود)
     last_panes = {}         # کندل‌های سالم هر پنل: 'ETH:15m' → candles
     last_pane_prices = {}   # آخرین قیمت سالم هر پنل: 'ETH:15m' → {price, changePct}
+    last_pane_overlays = {} # آخرین نمودار دوم سالم هر پنل: 'ETH:15m' → {symbol, candles, price}
     last_overlay = None     # آخرین کندل سالم نمودار دوم (مقایسه‌ای)
 
     def next_wait():
@@ -618,7 +619,12 @@ def main():
                 submit('tether_bg', lambda: tether_mod.sample_tether())
 
             pane_tasks = {}
+            pane_overlay_cfg = {}
             if panes and layout != 'single':
+                key_cfg = {}
+                for pc in (cfg.get('panes') or [])[:4]:
+                    if isinstance(pc, dict) and pc.get('symbol'):
+                        key_cfg[str(pc['symbol']) + ':' + str(pc.get('interval') or '15m')] = pc
                 for key, pf in panes.items():
                     if not isinstance(pf, dict) or ':' not in key:
                         continue
@@ -630,6 +636,16 @@ def main():
                     submit(('pfeed', key), lambda s=psym, iv=piv, f=pf_from, t=pf_to:
                            unpack_feed(market.feed(s, iv, min(60, limit), f, t)))
                     submit(('pquote', key), lambda s=psym: market.quote(s))
+                    # نمودار دوم مستقل همین پنل (هر پنل کلید overlay خودش را دارد)
+                    pcfg = key_cfg.get(key) or {}
+                    pov = pcfg.get('overlay') or {}
+                    posym = str(pov.get('symbol') or '').strip() if isinstance(pov, dict) else ''
+                    if (isinstance(pov, dict) and pov.get('enabled') and posym
+                            and posym.upper() != psym.upper()):
+                        pane_overlay_cfg[key] = posym
+                        submit(('poverlay', key), lambda s=posym, iv=piv:
+                               unpack_feed(market.feed(s, iv, min(60, limit), 0, 0)))
+                        submit(('poquote', key), lambda s=posym: market.quote(s))
 
             overlay = None
             ov = cfg.get('overlay') or {}
@@ -755,19 +771,76 @@ def main():
                             pc = (pf.get('candles') or [{}])[-1].get('c')
                             if pc and float(pc) > 0:
                                 pf['price'] = {'price': float(pc), 'changePct': 0.0}
+                    # نمودار دوم این پنل: هم‌تایم‌فریم با پنل (و روزانه اگر پنل
+                    # واقعاً روزانه برگشته)، همراه قیمت لحظه‌ای
+                    po_sym = pane_overlay_cfg.get(key)
+                    if po_sym:
+                        po_iv = key.split(':', 1)[1]
+                        if (po_iv not in ('1d', '3d', '1w')
+                                and _candles_daily(pf.get('candles') or [])):
+                            try:
+                                futs[('poverlay', key)] = pool.submit(
+                                    lambda s=po_sym: unpack_feed(
+                                        market.feed(s, '1d', min(60, limit), 0, 0)))
+                            except Exception:
+                                pass
+                        oc, oq = None, None
+                        if ('poverlay', key) in futs:
+                            try:
+                                oc, _osrc = futs[('poverlay', key)].result(
+                                    timeout=max(0.2, pane_deadline - time.time()))
+                            except Exception as e:
+                                record_error('market', f'pane overlay {po_sym}: {type(e).__name__}: {e}')
+                        if ('poquote', key) in futs:
+                            try:
+                                oq = futs[('poquote', key)].result(
+                                    timeout=max(0.2, pane_deadline - time.time()))
+                            except Exception:
+                                oq = None
+                        prev_ov = last_pane_overlays.get(key)
+                        if (not oc and prev_ov
+                                and str(prev_ov.get('symbol') or '').upper() == po_sym.upper()):
+                            oc = prev_ov.get('candles') or None
+                            if not oq:
+                                oq = prev_ov.get('price')
+                        if oc:
+                            ovobj = {'symbol': po_sym, 'candles': oc}
+                            if oq and float(oq.get('price') or 0) > 0:
+                                ovobj['price'] = {'price': float(oq['price']),
+                                                  'changePct': float(oq.get('changePct') or 0)}
+                            last_pane_overlays[key] = dict(ovobj)
+                            pf['overlay'] = ovobj
+                        elif prev_ov:
+                            pf['overlay'] = dict(prev_ov)
 
             # ---- نمودار دوم روی همان چارت (مقایسه‌ای؛ مثل تتر و دلار) ----
             if overlay_on:
                 oc = None
+                oq = None
                 try:
                     oc, _osrc = futs['overlay'].result(timeout=15)
                 except Exception as e:
                     record_error('market', f'overlay {osym}: {type(e).__name__}: {e}')
-                if oc is None and last_overlay and last_overlay.get('symbol') == osym:
-                    oc = last_overlay.get('candles')
+                if 'oquote' in futs:
+                    try:
+                        oq = futs['oquote'].result(timeout=3)
+                    except Exception:
+                        oq = None
+                prev_ov = last_overlay if isinstance(last_overlay, dict) else None
+                if oc is None and prev_ov and prev_ov.get('symbol') == osym:
+                    oc = prev_ov.get('candles')
+                    if not oq:
+                        oq = prev_ov.get('price')
                 if oc:
-                    last_overlay = {'symbol': osym, 'candles': oc}
-                    overlay = {'symbol': osym, 'candles': oc}
+                    ovobj = {'symbol': osym, 'candles': oc}
+                    if oq and float(oq.get('price') or 0) > 0:
+                        ovobj['price'] = {'price': float(oq['price']),
+                                          'changePct': float(oq.get('changePct') or 0)}
+                    elif (prev_ov and prev_ov.get('symbol') == osym
+                          and prev_ov.get('price')):
+                        ovobj['price'] = prev_ov.get('price')
+                    last_overlay = dict(ovobj)
+                    overlay = ovobj
 
             render_ok = True
             try:
