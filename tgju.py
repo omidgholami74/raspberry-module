@@ -610,14 +610,17 @@ def _day_epoch(text):
 def _summary_candles(rows):
     """ردیف‌های جدول خلاصهٔ سایت → کندل روزانه (نیمه‌شب UTC)
 
-    ستون‌ها: [بستن، کمترین، بیشترین، باز، تغییر، درصد، تاریخ میلادی، تاریخ شمسی]
+    ستون‌ها: [باز، کمترین، بیشترین، بستن، تغییر، درصد، تاریخ میلادی، تاریخ شمسی]
+    (با tvdata راستی‌آزمایی شد: ستون اول «باز» است و ستون چهارم «بستن»؛
+    اگر جابه‌جا خوانده شوند رنگ همهٔ کندل‌ها برعکس می‌شود).
     سایت جدیدترین ردیف را اول می‌دهد؛ روز تکراری یکی می‌شود.
     """
     days = {}
     for r in rows or []:
         if not isinstance(r, (list, tuple)) or len(r) < 7:
             continue
-        close = num(r[0])
+        op = num(r[0])
+        close = num(r[3])
         if close <= 0:
             continue
         day = _day_epoch(r[6])
@@ -625,7 +628,8 @@ def _summary_candles(rows):
             continue
         low = num(r[1]) or close
         high = num(r[2]) or close
-        op = num(r[3]) or close
+        if not op:
+            op = close
         if high < low:
             low, high = high, low
         cur = days.get(day)

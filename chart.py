@@ -362,6 +362,78 @@ def overlay_points(candles, overlay):
     return out, last_px
 
 
+def overlay_ohlc(candles, overlay):
+    """کندل‌های نمودار دوم نرمال‌شده روی اسکیل چارت اصلی (مثل overlay_points).
+    خروجی: [(index, o, h, l, c)] — هر کندل دوم به کندل اصلی هم‌زمانش می‌چسبد
+    و نسبت از آخرین بستنِ مشترک با شروع محاسبه می‌شود."""
+    if not isinstance(overlay, dict) or not candles or len(candles) < 2:
+        return []
+    raw = []
+    for c in (overlay.get('candles') or []):
+        try:
+            t = int(c.get('t') or 0)
+            cl = float(c.get('c') or 0)
+            op = float(c.get('o') or cl)
+            hi = float(c.get('h') or cl)
+            lo = float(c.get('l') or cl)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if t <= 0 or cl <= 0 or op <= 0:
+            continue
+        hi = max(hi, op, cl)
+        lo = min(lo, op, cl)
+        raw.append((t, op, hi, lo, cl))
+    if not raw:
+        return []
+    raw.sort(key=lambda x: x[0])
+    start_t = raw[0][0]
+    base_i = None
+    for i, c in enumerate(candles):
+        try:
+            ct = int(c.get('t') or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if ct >= start_t:
+            base_i = i
+            break
+    if base_i is None:
+        return []
+    try:
+        mb = float(candles[base_i].get('c') or 0)
+        base_t = int(candles[base_i].get('t') or 0)
+    except (TypeError, ValueError, AttributeError):
+        return []
+    if mb <= 0:
+        return []
+    j = 0
+    while j + 1 < len(raw) and raw[j + 1][0] <= base_t:
+        j += 1
+    o0 = raw[j][4]
+    if o0 <= 0:
+        return []
+    ratio = mb / o0
+    out = []
+    cur = raw[j]
+    for i in range(base_i, len(candles)):
+        try:
+            t = int(candles[i].get('t') or 0)
+        except (TypeError, ValueError, AttributeError):
+            t = 0
+        while j + 1 < len(raw) and raw[j + 1][0] <= t:
+            j += 1
+            cur = raw[j]
+        out.append((i, cur[1] * ratio, cur[2] * ratio, cur[3] * ratio, cur[4] * ratio))
+    return out
+
+
+def overlay_colors(bg):
+    """رنگ کندل‌های نمودار دوم (بنفش/آبی) که با پس‌زمینه محو می‌شود
+    تا از کندل‌های اصلی سبز/قرمز خواناتر جدا باشد."""
+    def _fade(c, k=0.6):
+        return tuple(int(bg[i] * (1 - k) + c[i] * k) for i in range(3))
+    return _fade((170, 128, 255)), _fade((96, 112, 205))
+
+
 def overlay_last_price(overlay, fallback=0.0):
     """قیمت لحظه‌ای نمودار دوم (از قیمت زنده؛ وگرنه آخرین بستن)."""
     p = overlay.get('price') if isinstance(overlay, dict) else None
@@ -775,14 +847,13 @@ class ChartRenderer:
         lo = min(c['l'] for c in candles)
         hi = max(c['h'] for c in candles)
         # نمودار دوم: از اولین کندل مشترک نرمال می‌شود و در اسکیل هم دیده می‌شود
-        # (تا خط نمودار دوم از بالا/پایین بریده نشود).
-        ov_pts = []
+        # (تا کندل‌های نمودار دوم از بالا/پایین بریده نشوند).
+        ov_series = []
         if isinstance(overlay, dict):
-            ov_pts, _ov_last = overlay_points(candles, overlay)
-            if ov_pts:
-                ov_vals = [v for _i, v in ov_pts]
-                lo = min(lo, min(ov_vals))
-                hi = max(hi, max(ov_vals))
+            ov_series = overlay_ohlc(candles, overlay)
+            for _i, _oo, oh, ol, _oc in ov_series:
+                lo = min(lo, ol)
+                hi = max(hi, oh)
 
         ip = ind_params or {}
         ser = {}
@@ -859,6 +930,13 @@ class ChartRenderer:
             body_mode = 'hollow'
         elif chart_type == 'candles':
             body_mode = candle_mode if candle_mode in ('solid', 'hollow', 'border') else 'solid'
+        # نمودار دوم مقایسه‌ای — کندل‌های محو و با رنگ متفاوت، پشت کندل‌های اصلی
+        if overlay:
+            try:
+                self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0)
+            except Exception:
+                pass
+
         candle_like = chart_type in ('candles', 'heikin', 'hollow', 'bars')
         if candle_like:
             for i, c in enumerate(candles):
@@ -895,15 +973,6 @@ class ChartRenderer:
                 self.d.line([(px0, yy), (cx1 - 1, yy)], fill=col)
             self.d.polygon(poly, fill=None)
             self._polyline(pts, base, 2)
-
-        # نمودار دوم مقایسه‌ای روی همان چارت (مثل تتر و دلار) — نرمال‌شده از اولین کندل
-        # (خطای نمودار دوم نباید رسم خطوط کاربر/قیمت را متوقف کند)
-        if overlay:
-            try:
-                self._draw_overlay_compare(overlay, candles, Y, px0, cx1, y0, y_bot, slot, cx0,
-                                           pts_norm=ov_pts)
-            except Exception:
-                pass
 
         # خط/بازهٔ قیمت هدف (رنگی) — اسکیل را تغییر نمی‌دهد، فقط در ناحیهٔ رسم بریده می‌شود
         # (فیل بازه بالاتر، پشت کندل‌ها کشیده شد — اینجا فقط خط‌چین و تگ)
@@ -1353,27 +1422,34 @@ class ChartRenderer:
                     overlay=feed.get('overlay') or None)
 
     # ---------- نمودار دوم مقایسه‌ای روی همان چارت ----------
-    def _draw_overlay_compare(self, overlay, candles, y_of, px0, cx1, y0, y_bot, slot, cx0,
-                              pts_norm=None):
-        """نمودار دوم را از اولین کندل مشترک (نرمال‌شده) روی اسکیل چارت اصلی می‌کشد.
-        مثل مقایسهٔ تتر و دلار: هر دو از یک نقطه شروع می‌شوند و حرکتشان دیده می‌شود."""
+    def _draw_overlay_compare(self, overlay, candles, y_of, px0, cx1, y0, y_bot, slot, cx0):
+        """نمودار دوم را از اولین کندل مشترک (نرمال‌شده) روی اسکیل چارت اصلی
+        به‌صورت کندل‌های کم‌رنگ با رنگ متفاوت (بنفش/آبی) می‌کشد."""
         if not isinstance(overlay, dict):
             return
         sym = str(overlay.get('symbol') or '')
         if len(candles) < 2 or not sym:
             return
-        pts = pts_norm
-        if pts is None:
-            pts, _last = overlay_points(candles, overlay)
-        if len(pts) < 2:
+        series = overlay_ohlc(candles, overlay)
+        if not series:
             return
-        xy = [(int(cx0 + i * slot), int(max(y0, min(y_bot - 1, y_of(v))))) for i, v in pts]
-        if len(xy) >= 2:
-            color = (180, 120, 255)
-            self._polyline(xy, color, 1)
-            # نقطهٔ انتهایی نمودار دوم
-            ex, ey = xy[-1]
-            self.d.ellipse([ex - 2, ey - 2, ex + 2, ey + 2], fill=color)
+        t = self.theme
+        up_col, dn_col = overlay_colors(t['bg'])
+        bw = max(1, min(int(slot * 0.34), 12))
+
+        def _c(v):
+            return int(max(y0, min(y_of(v), y_bot - 1)))
+
+        for i, o, h, l, c in series:
+            x = int(cx0 + i * slot)
+            col = up_col if c >= o else dn_col
+            self.d.line([(x, _c(h)), (x, _c(l))], fill=col, width=1)
+            top, bot = _c(o), _c(c)
+            if top > bot:
+                top, bot = bot, top
+            if bot - top < 1:
+                bot = top + 1
+            self.d.rectangle([x - bw // 2, top, x + bw // 2, bot], fill=col)
         self._mark((px0, y0, cx1, y_bot))
 
     # ---------- راهنمای دو قیمت روی چارت (حالت تکی با نمودار دوم) ----------

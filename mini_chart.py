@@ -30,7 +30,7 @@ class MiniChart:
         # ایمپورت تنبل (مانند fmt_price) تا حلقهٔ ایمپورت ایجاد نشود
         from chart import (alert_phase, axis_gap, hex_to_rgb, iran_clock, scale,
                            overlay_trim_main, overlay_points, overlay_valid_points,
-                           overlay_last_price)
+                           overlay_last_price, overlay_ohlc, overlay_colors)
         fonts = fonts or {}
         pane_ind = pane_ind or {}
 
@@ -50,17 +50,21 @@ class MiniChart:
             return
 
         # نمودار دوم همین پنل: هم‌ترازی مشترک با چارت اصلی (مثل حالت تکی)
-        ov_pts, ov_last = [], 0.0
+        ov_pts, ov_last, ov_series = [], 0.0, []
         if overlay:
             if overlay_valid_points(overlay):
                 candles = overlay_trim_main(candles, overlay)
                 ov_pts, ov_last = overlay_points(candles, overlay)
+                ov_series = overlay_ohlc(candles, overlay)
         closes = [c['c'] for c in candles]
         lo, hi = min(closes), max(closes)
         if ov_pts:
             ov_vals = [v for _i, v in ov_pts]
             lo = min(lo, min(ov_vals))
             hi = max(hi, max(ov_vals))
+        for _i, _oo, oh, ol, _oc in ov_series:
+            lo = min(lo, ol)
+            hi = max(hi, oh)
         # بازهٔ قیمتی هدف این پنل وارد اسکیل نمی‌شود (عدم اثر روی محور)
         marks = [float(m) for m in (mark_from, mark_to) if m and m > 0]
         pad_v = (hi - lo) * 0.08 or 1e-9
@@ -189,6 +193,21 @@ class MiniChart:
         mid = (gy0 + gy1) // 2
         self.r._dashed_h(mid, gx0, gx1, t['grid'], 3, 5)
 
+        # نمودار دوم: کندل‌های محو با رنگ متفاوت (بنفش/آبی)، پشت کندل‌های اصلی
+        if ov_series:
+            ov_up, ov_dn = overlay_colors(t['bg'])
+            obw = max(1, min(int(slot * 0.34), 10))
+            for i, o, h, l, c in ov_series:
+                x = int(gx0 + i * slot + slot / 2)
+                col = ov_up if c >= o else ov_dn
+                d.line([(x, clipY(h)), (x, clipY(l))], fill=col)
+                top, bot = clipY(o), clipY(c)
+                if top > bot:
+                    top, bot = bot, top
+                if bot - top < 1:
+                    bot = top + 1
+                d.rectangle([x - obw // 2, top, x + obw // 2, bot], fill=col)
+
         if chart_type in ('candles', 'heikin'):
             bw = max(1, min(int(slot * 0.6), 8))
             for i, c in enumerate(candles):
@@ -213,13 +232,6 @@ class MiniChart:
                 poly = [(gx0, gy1)] + pts + [(gx1, gy1)]
                 d.polygon(poly, fill=t['bb'])  # رنگ ملایم بولینگر به‌عنوان فیل
             self.r._polyline(pts, col, 2)
-
-        # خط نمودار دوم (نرمال‌شده از اولین کندل مشترک، مثل chart.py تکی)
-        if ov_pts and len(ov_pts) >= 2:
-            ov_xy = [(int(gx0 + i * slot + slot / 2), clipY(v)) for i, v in ov_pts]
-            self.r._polyline(ov_xy, (180, 120, 255), 1)
-            ex, ey = ov_xy[-1]
-            d.ellipse([ex - 2, ey - 2, ex + 2, ey + 2], fill=(180, 120, 255))
 
         # اندیکاتورهای پنل — سه Moving Average (ma1/ma2/ma3) با پارامترهای هر پنل.
         # فرمت قدیمی (ma/ema/bbands) نادیده گرفته می‌شود؛ ma قدیمی → ma1.
