@@ -1341,7 +1341,10 @@ class ChartRenderer:
                     mark_from=mf, mark_to=mt,
                     mark_color=feed.get('markColor') or '',
                     marks_list=feed.get('marksList') or [],
-                    trend_lines=trend_lines_for(feed, p['symbol']),
+                    # خطوط از فید پنل (snapshot)؛ در poll سبک فید خالی است
+                    # → از cfg.trendLines همان نماد بخوان تا خط در چندتایی هم بیاید
+                    trend_lines=(trend_lines_for(feed, p['symbol'])
+                                 or trend_lines_for(cfg, p['symbol'])),
                     pane_ind=_norm_pane_ind(feed.get('paneIndicators')),
                     ind_params=ipn,
                     fonts=fs,
