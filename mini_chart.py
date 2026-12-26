@@ -115,33 +115,36 @@ class MiniChart:
 
         # قیمت + درصد (بالا-چپ) — فونت درشت قیمت زنده
         ch_col = t['up'] if change_pct >= 0 else t['down']
+        p_size = price_size
         if ps:
             # اگر عدد بزرگ جا نشد، اندازه به‌صورت خودتنظیم کوچک می‌شود
             avail_pw = max(30, inner_w - (pad + sw + 8 + tfw) - 8)
-            p_size = price_size
             while p_size > 9 and d.textlength(ps, font=self.r.fonts.get(p_size, True)) > avail_pw:
                 p_size -= 1
             pw = d.textlength(ps, font=self.r.fonts.get(p_size, True))
             self.r._text((x1 - pad - pw, y0 + head_h // 2), ps, p_size, ch_col, True, 'lm')
-        chs = ('+' if change_pct >= 0 else '') + f'{change_pct:.1f}%'
-        cw = d.textlength(chs, font=self.r.fonts.get(chg_size, True))
-        self.r._text((x1 - pad - cw, y0 + head_h + 13), chs, chg_size, ch_col, anchor='lm')
-        # قیمت لحظه‌ای نمودار دوم با نامش (زیر هدر، سمت چپ)
-        ov_name = ''
+        # قیمت نمودار دوم با نامش — زیر قیمت اصلی، هم‌اندازه و با رنگ متفاوت
+        ov_txt = ''
         if overlay and ov_pts:
             ov_name = str((overlay or {}).get('symbol') or '').upper()[:12]
             ov_price = overlay_last_price(overlay, ov_last)
             ov_txt = (ov_name + ' ' + (_fp(ov_price) if ov_price > 0 else '')).strip()
-            if ov_txt:
-                ov_sz = max(8, int(9 * scale(None, fonts.get('timeframe', 100))))
-                avail_ov = max(20, inner_w - cw - 8)
-                while ov_sz > 7 and d.textlength(ov_txt, font=self.r.fonts.get(ov_sz, True)) > avail_ov:
-                    ov_sz -= 1
-                self.r._text((x0 + pad, y0 + head_h + 13), ov_txt, ov_sz,
-                             (180, 120, 255), True, 'lm')
+        row_h = max(26, (p_size + 8) if ov_txt else 0, chg_size + 16)
+        row_y = y0 + head_h + row_h / 2
+        chs = ('+' if change_pct >= 0 else '') + f'{change_pct:.1f}%'
+        cw = d.textlength(chs, font=self.r.fonts.get(chg_size, True))
+        if ov_txt:
+            self.r._text((x0 + pad, row_y), chs, chg_size, ch_col, anchor='lm')
+            osz = p_size
+            avail_ov = max(20, inner_w - cw - 8)
+            while osz > 9 and d.textlength(ov_txt, font=self.r.fonts.get(osz, True)) > avail_ov:
+                osz -= 1
+            self.r._text((x1 - pad, row_y), ov_txt, osz, (180, 120, 255), True, 'rm')
+        else:
+            self.r._text((x1 - pad - cw, row_y), chs, chg_size, ch_col, anchor='lm')
 
         # ناحیهٔ رسم + خط بازهٔ هدف (با فونت بزرگ درصد، پلات کمی پایین‌تر شروع می‌شود)
-        gx0, gy0 = x0 + pad, y0 + head_h + max(26, chg_size + 16)
+        gx0, gy0 = x0 + pad, y0 + head_h + row_h
         axx = x1 - pad - axw                 # شروع نوار محور Y (جداکننده همین‌جا)
         # فاصلهٔ کوچک نمودار از محور Y — خطوط و کندل تا خودِ محور نمی‌روند
         gx1, gy1 = axx - axis_gap(x1 - x0), y1 - pad - 4 - date_h
@@ -296,7 +299,7 @@ class MiniChart:
             if len(pts) >= 2:
                 self.r._polyline(pts, lcol, 1)
         if alert:
-            self.r._text((x0 + pad, (gy0 + 9) if ov_name else (y0 + head_h + 13)), 'ALERT', 9,
+            self.r._text((x0 + pad, (gy0 + 9) if ov_txt else (row_y)), 'ALERT', 9,
                          ph['edge'], True, 'lm')
 
         # محور X — نوار تاریخ/زمان پایین پنل (شمسی یا میلادی از کانفیگ)

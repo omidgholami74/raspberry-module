@@ -1177,10 +1177,11 @@ class ChartRenderer:
         self._mark(rect)
 
     # ---------- قیمت لحظه‌ای گوشهٔ بالا-راستِ خودِ چارت ----------
-    def _draw_price_corner(self, rect, price, chg, style='corner'):
+    def _draw_price_corner(self, rect, price, chg, style='corner', overlay=None):
         """
         قیمت به‌صورت یک عدد در گوشهٔ بالا-راستِ ناحیهٔ چارت (روی خود چارت).
         style: chart (پیش‌فرض: خیلی درشت مثل هدر، روی چارت) | corner | badge | callout
+        قیمت نمودار دوم (در صورت فعال بودن) زیر قیمت اصلی، با همان اندازه و رنگ متفاوت.
         """
         t = self.theme
         x0, y0, x1, _y1 = rect
@@ -1208,6 +1209,7 @@ class ChartRenderer:
         fc = self.fonts.get(csize, True)
         cw = self.d.textlength(chs, font=fc)
 
+        ov_y = None
         if style == 'badge':
             bw = int(w + cw + 22)
             bh = int(size * 0.82) + 10
@@ -1216,21 +1218,44 @@ class ChartRenderer:
                        (0, 0, 0) if chg >= 0 else (255, 255, 255), True, 'rm')
             self._text((rx - 10 - w, y0 + pad + bh / 2), chs, csize,
                        (0, 0, 0) if chg >= 0 else (255, 255, 255), True, 'rm')
+            ov_y = y0 + pad + bh + size * 0.9
         elif style == 'chart':
             # مثل هدر: عدد خیلی درشت، درصد تغییر در سمت چپِ عدد
             self._text((rx, y0 + pad + size * 0.62), ps, size, col, True, 'rm')
             self._text((rx - w - 12, y0 + pad + size * 0.62), chs, csize, col, True, 'rm')
+            ov_y = y0 + pad + size * 0.62 + size * 1.18
         elif style == 'callout':
             self._text((rx, y0 + pad + size * 0.5), ps, size, col, True, 'rm')
             self._text((rx - w - 10, y0 + pad + size * 0.5), chs, csize, col, True, 'rm')
             ly = self._last_price_y
             if ly is not None and ly > y0 + pad + size + 6:
                 self.d.line([(rx - w, y0 + pad + size * 0.6), (rx, ly)], fill=col, width=1)
+            ov_y = y0 + pad + size * 0.5 + size * 1.18
         else:   # corner
             self._text((rx, y0 + pad + size * 0.55), ps, size, col, True, 'rm')
             self._text((rx - w - 10, y0 + pad + size * 0.55), chs, csize, col, True, 'rm')
+            ov_y = y0 + pad + size * 0.55 + size * 1.18
 
-        self._mark((int(rx - w - cw - 30), y0, int(rx + 2), y0 + pad + int(size * 1.5)))
+        # قیمت نمودار دوم: دقیقاً زیر قیمت اصلی، هم‌اندازه و با رنگ متفاوت
+        ov_txt = ''
+        if isinstance(overlay, dict):
+            pts = overlay_valid_points(overlay)
+            if pts:
+                op = overlay_last_price(overlay, pts[-1][1])
+                osym = str(overlay.get('symbol') or '').upper()[:12]
+                if op > 0:
+                    ov_txt = (f'{osym} {fmt_price(op)}' if osym else fmt_price(op)).strip()
+        mark_bot = y0 + pad + int(size * 1.5)
+        if ov_txt and ov_y is not None:
+            ov_col = (180, 120, 255)
+            osize = size
+            max_ow = max(60, int((px1 - x0) * 0.88))
+            while osize > 12 and self.d.textlength(ov_txt, font=self.fonts.get(osize, True)) > max_ow:
+                osize -= 2
+            self._text((rx, ov_y), ov_txt, osize, ov_col, True, 'rm')
+            mark_bot = max(mark_bot, int(ov_y + osize * 0.65))
+
+        self._mark((int(rx - w - cw - 30), y0, int(rx + 2), mark_bot))
 
     # ---------- بنر آلارم (قیمت داخل بازهٔ هدف) ----------
     def _draw_alert(self, rect, price, lo_m, hi_m):
@@ -1494,13 +1519,14 @@ class ChartRenderer:
                              overlay=(overlay if isinstance(overlay, dict) else None))
             # نماد + تایم‌فریم روی خود چارت (حالت تکی) — به‌جای هدر
             self._draw_chart_title(price_rect, cfg)
-            if isinstance(overlay, dict) and overlay:
+            if isinstance(overlay, dict) and overlay and cfg.get('priceStyle', 'chart') == 'header':
                 self._draw_overlay_legend(price_rect, cfg, price, chg, overlay)
             if alert:
                 self._draw_alert(price_rect, price, mvals[0], mvals[-1])
             if price > 0 and cfg.get('priceStyle', 'chart') != 'header':
                 self._draw_price_corner(price_rect, price, chg,
-                                        cfg.get('priceStyle', 'chart'))
+                                        cfg.get('priceStyle', 'chart'),
+                                        overlay=(overlay if isinstance(overlay, dict) else None))
             y += L['price']
             if L['vol']:
                 self._draw_volume((0, y, self.W, y + L['vol']), data)
