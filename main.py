@@ -457,6 +457,10 @@ def main():
         nonlocal was_offline
         was_offline = True
         try:
+            auto_hotspot_if_offline(note or 'no internet')
+        except Exception:
+            pass
+        try:
             if have_frame:
                 renderer.status(False, note)
             else:
@@ -474,8 +478,6 @@ def main():
                     renderer.status(False, f'{int(time.time() - last_ok)}s')
                 except Exception:
                     pass
-
-    wait_for_network(hosts=[api_host])
 
     # ---------- هات‌اسپات + صفحهٔ محلی ----------
     # اول از کانفیگ ذخیره‌شدهٔ قبلی بالا می‌آید (حتی بدون اینترنت/سرور)، تا
@@ -513,6 +515,46 @@ def main():
     except Exception as e:
         log(f'heartbeat off: {e}')
     _last_wifi_hb = time.time()
+    _last_auto_hs = [0.0]
+
+    def auto_hotspot_if_offline(note='no internet', check=True):
+        """اینترنت/آی‌پی نیست → خودش هات‌اسپات را با کانفیگ ذخیره‌شده روشن می‌کند."""
+        if not hotspot:
+            return
+        now = time.time()
+        if now - _last_auto_hs[0] < 60:
+            return
+        _last_auto_hs[0] = now
+        try:
+            if hotspot.status(force=True).get('enabled'):
+                return
+            if check:
+                # فقط وقتی واقعاً اینترنت/شبکه نیست؛ خرابی سرور به‌تنهایی کافی نیست
+                targets = [(api_host, 443), ('1.1.1.1', 53), ('8.8.8.8', 53)]
+                for host, port in targets:
+                    if not host:
+                        continue
+                    try:
+                        socket.create_connection((host, port), timeout=2).close()
+                        return
+                    except OSError:
+                        continue
+            ok = hotspot.force_on()
+            hb_info['hotspot'] = hotspot_summary()
+            hs_state['hotspot'] = hb_info['hotspot']
+            if ok:
+                log(f'hotspot auto-on ({note}): ssid='
+                    f'{hs_state["hotspot"].get("ssid") or "-"} '
+                    f'ip={hs_state["hotspot"].get("ip") or "-"}')
+            else:
+                err = hs_state['hotspot'].get('error', '')
+                log(f'hotspot auto-on failed: {err}')
+                record_error('hotspot', f'auto-on failed: {err}')
+        except Exception as e:
+            log(f'hotspot auto-on error: {e}')
+
+    if not wait_for_network(hosts=[api_host]):
+        auto_hotspot_if_offline('no network at boot', check=False)
     if LOCAL_UI_IMPORT_ERROR:
         log(f'local ui load failed — off: {LOCAL_UI_IMPORT_ERROR}')
     if localui:

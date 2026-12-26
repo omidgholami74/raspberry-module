@@ -162,8 +162,9 @@ up_ap() {
   local ifc="${1:-$AP_IF}" i=0
   [ -n "$ifc" ] || return 1
   nmcli connection down "$AP_CON" >/dev/null 2>&1 || true
-  nmcli connection up "$AP_CON" >/dev/null 2>&1 || true
-  while [ "$i" -lt 12 ]; do
+  nmcli connection up "$AP_CON" ifname "$ifc" >/dev/null 2>&1 \
+    || nmcli connection up "$AP_CON" >/dev/null 2>&1 || true
+  while [ "$i" -lt 24 ]; do
     if ip -4 -o addr show "$ifc" 2>/dev/null | grep -q "inet $AP_IP/"; then
       return 0
     fi
@@ -285,18 +286,25 @@ bring_up() {
   local wlan chan
   wlan="$(wlan_if)"
   [ -n "$wlan" ] || return 1
-  ensure_iface || return 1
-  chan="$(sta_channel)"
-  if [ -n "$chan" ] && profile "$AP_IF" "" "$chan" && up_ap "$AP_IF"; then
-    printf 'ap0'
-    return 0
-  fi
-  if profile "$AP_IF" bg && up_ap "$AP_IF"; then
-    printf 'ap0'
-    return 0
+  # ap0 (هم‌زمان با وای‌فای کلاینت). اگر ساخت ap0 نشد (راننده یا رادیوی
+  # بدون اینترنت) باز هم پلهٔ آخر امتحان می‌شود تا هات‌اسپات بی‌جواب نماند.
+  if ensure_iface; then
+    sleep 0.5
+    chan="$(sta_channel)"
+    if [ -n "$chan" ] && profile "$AP_IF" "" "$chan" && up_ap "$AP_IF"; then
+      printf 'ap0'
+      return 0
+    fi
+    if profile "$AP_IF" bg && up_ap "$AP_IF"; then
+      printf 'ap0'
+      return 0
+    fi
   fi
   # آخرین راه: خود رادیو AP می‌شود (SSID حتماً دیده می‌شود، اتصال کلاینت می‌رود)
   iw dev "$AP_IF" del >/dev/null 2>&1 || true
+  # اتصال کلاینت/تلاش DHCP قبلی باید کنار برود تا رادیو آزاد شود
+  nmcli device disconnect "$wlan" >/dev/null 2>&1 || true
+  ip link set "$wlan" up >/dev/null 2>&1 || true
   if profile "$wlan" bg && up_ap "$wlan"; then
     printf 'direct'
     return 0

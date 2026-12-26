@@ -10,6 +10,7 @@
   * status()    → وضعیت زنده (SSID/IP/تعداد کلاینت) با کش کوتاه
   * ensure()    → در بوت، از hotspot.json آخرین کانفیگ را بالا می‌آورد
                   (حتی وقتی هنوز شبکه/سرور در دسترس نیست)
+  * force_on()  → وقتی اینترنت/آی‌پی نیست، هات‌اسپات را با همان کانفیگ روشن می‌کند
 
 کارهای روت با hotspot.sh انجام می‌شود؛ این ماژول با قاعدهٔ باریک sudo
 (`${RUN_USER} … NOPASSWD: /usr/bin/bash /opt/cryptochart/hotspot.sh …`)
@@ -138,6 +139,13 @@ def ensure():
     if _script():
         _call('ensure', timeout=APPLY_TIMEOUT)
     return status(force=True)
+
+
+def force_on():
+    """وقتی ماژول اینترنت/آی‌پی نگرفت: هات‌اسپات را با SSID/رمز ذخیره‌شده روشن کن."""
+    cur = read_state()
+    return apply({'enabled': True, 'ssid': cur.get('ssid') or _DEFAULTS['ssid'],
+                  'pass': cur.get('pass') or ''}, force=True)
 
 
 def apply(cfg, force=False):
