@@ -193,9 +193,9 @@ class MiniChart:
         mid = (gy0 + gy1) // 2
         self.r._dashed_h(mid, gx0, gx1, t['grid'], 3, 5)
 
-        # نمودار دوم: کندل‌های محو با رنگ متفاوت (بنفش/آبی)، پشت کندل‌های اصلی
+        # نمودار دوم: کندل‌های محو با همان رنگ چارت اصلی (سبز/قرمز)، پشت کندل‌ها
         if ov_series:
-            ov_up, ov_dn = overlay_colors(t['bg'])
+            ov_up, ov_dn = overlay_colors(t)
             obw = max(1, min(int(slot * 0.34), 10))
             for i, o, h, l, c in ov_series:
                 x = int(gx0 + i * slot + slot / 2)

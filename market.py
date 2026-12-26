@@ -36,6 +36,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
 
+# خطاهای گذرای شبکه (TLS نیمه‌کاره قطع شد / اتصال ریست شد) در وای‌فای ضعیف
+# زیادند و در کسری از ثانیه رخ می‌دهند؛ یک بار دیگر ارزش امتحان دارند.
+_TRANSIENT_HINTS = ('eof occurred', 'unexpected_eof', 'remotedisconnected',
+                    'remote end closed', 'connection reset', 'connectionreset',
+                    'connection aborted', 'broken pipe')
+
+
+def is_transient_net_error(e):
+    txt = ('%s: %s' % (type(e).__name__, e)).lower()
+    return any(h in txt for h in _TRANSIENT_HINTS)
+
 try:
     import tgju
 except Exception as _e:      # فایل نبود/نیمه‌آپدیت → بازار ایران از دادهٔ سرور
@@ -298,8 +309,16 @@ class MarketFeed:
         })
         # ریدایرکت را خطا می‌گیریم (BrsApi با کلید منقضی به فایل ۲ گیگابایتی
         # ریدایرکت می‌کرد و دانلود بی‌پایان کل حلقهٔ چارت را قفل می‌کرد).
-        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as r:
-            return json.loads(r.read().decode('utf-8'))
+        for attempt in (0, 1):
+            try:
+                with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as r:
+                    return json.loads(r.read().decode('utf-8'))
+            except Exception as e:
+                # فقط قطعی گذرا تکرار می‌شود؛ تایم‌اوت دوباره وقت نمی‌گیرد
+                if attempt == 0 and is_transient_net_error(e):
+                    time.sleep(0.5)
+                    continue
+                raise
 
     def _get(self, key, ttl, fn):
         now = time.time()

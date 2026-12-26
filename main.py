@@ -30,23 +30,6 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from chart import ChartRenderer, Screen
 from wifi import scan as wifi_scan, current as wifi_current, connect as wifi_connect, WifiReporter
 
-# هات‌اسپات خود ماژول + صفحهٔ محلی روی آن. هیچ‌کدام نباید چارت را از کار بیندازند.
-try:
-    import hotspot
-except Exception as _e:
-    hotspot = None
-    HOTSPOT_IMPORT_ERROR = f'{type(_e).__name__}: {_e}'
-else:
-    HOTSPOT_IMPORT_ERROR = ''
-
-try:
-    import localui
-except Exception as _e:
-    localui = None
-    LOCAL_UI_IMPORT_ERROR = f'{type(_e).__name__}: {_e}'
-else:
-    LOCAL_UI_IMPORT_ERROR = ''
-
 # فایل بازار/آپدیت نیمه‌آپدیت یا خراب نباید کل ماژول را از کار بیندازد
 # (قبلاً اگر tgju.py یا market.py سر جایش نبود، سرویس بالا نمی‌آمد و صفحه سیاه
 # می‌ماند). حالا بدونه آن‌ها هم چارت با دادهٔ سرور بالا می‌آید.
@@ -83,7 +66,6 @@ POLL_WAIT = 45          # سرور تا ۱۵ ثانیه نگه می‌دارد +
 RETRY_BASE = 2          # خطاهای کوتاه سریع جبران شوند (چارت روی صفحه می‌ماند)
 RETRY_MAX = 15
 PANE_BUDGET = 12        # سقف زمان فچ پنل‌های چندچارت در هر سیکل (ثانیه)
-LOCAL_UI_PORT = 8080    # صفحهٔ محلی روی هات‌اسپات (http://10.42.0.1:8080)
 HEARTBEAT_EVERY = 5     # ثانیه — ضربان مستقل از poll/چارت؛ وب‌اپ همیشه «آنلاین» ببیند
 HEARTBEAT_WIFI_EVERY = 30
 IRAN_TZ_OFFSET = 3 * 3600 + 1800   # Asia/Tehran = UTC+03:30 (بدونdst)
@@ -119,6 +101,17 @@ def log(msg):
     print(f'[{clock}] {msg}', flush=True)
 
 
+# قطعی گذرای TLS/اتصال (در وای‌فای ضعیف زیاد است) — یک بار دیگر امتحان شود
+_TRANSIENT_HINTS = ('eof occurred', 'unexpected_eof', 'remotedisconnected',
+                    'remote end closed', 'connection reset', 'connectionreset',
+                    'connection aborted', 'broken pipe')
+
+
+def is_transient_net_error(e):
+    txt = ('%s: %s' % (type(e).__name__, e)).lower()
+    return any(h in txt for h in _TRANSIENT_HINTS)
+
+
 class ApiClient:
     """کلاینت HTTP سبک روی urllib — بدون وابستگی خارجی."""
 
@@ -132,8 +125,17 @@ class ApiClient:
             'Accept': 'application/json',
             'Connection': 'close',
         })
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode('utf-8', 'replace')
+        for attempt in (0, 1):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    raw = r.read().decode('utf-8', 'replace')
+                break
+            except Exception as e:
+                # قطعی ناگهانی TLS یک بار دوباره زده می‌شود؛ تایم‌اوت نه
+                if attempt == 0 and is_transient_net_error(e):
+                    time.sleep(0.5)
+                    continue
+                raise
         try:
             return json.loads(raw)
         except json.JSONDecodeError as e:
@@ -170,7 +172,7 @@ class ApiClient:
         """پشتیبان: وقتی منبع محلی جواب نداد، کندل از خود سرور."""
         q = urllib.parse.urlencode({'api': 'snapshot', 'symbol': symbol,
                                     'interval': interval})
-        data = self._fetch(f'{self.base}/index.php?{q}', timeout=12)
+        data = self._fetch(f'{self.base}/index.php?{q}', timeout=20)
         return data if isinstance(data, dict) else {}
 
     def feed(self):
@@ -200,7 +202,7 @@ def wait_for_network(deadline_s=120, hosts=()):
 
 
 def build_heartbeat(info):
-    """بستهٔ ضربان: نسخه، وای‌فای، هات‌اسپات و آخرین خطاهای ماژول."""
+    """بستهٔ ضربان: نسخه، وای‌فای و آخرین خطاهای ماژول."""
     mod = info.get('module') or {}
     started = float(info.get('started') or time.time())
     return {
@@ -210,7 +212,6 @@ def build_heartbeat(info):
             'uptime': int(max(0, time.time() - started)),
         },
         'wifi': info.get('wifi') or {},
-        'hotspot': info.get('hotspot') or {},
         'errors': errors_snapshot()[-6:],
     }
 
@@ -237,45 +238,12 @@ def validate_config(cfg):
 
 
 def module_ip_now():
-    """IP فعلی ماژول برای نمایش روی LCD: وای‌فای خانه، وگرنه هات‌اسپات."""
+    """IP فعلی ماژول برای نمایش روی LCD (وای‌فای خانه)."""
     try:
         _s, ip = wifi_current()
-        if ip:
-            return ip
-    except Exception:
-        pass
-    try:
-        return str((hotspot_summary() or {}).get('ip') or '')
+        return ip or ''
     except Exception:
         return ''
-
-
-def hotspot_summary():
-    """وضعیت هات‌اسپات برای گزارش به سرور/وب‌اپ (خطا هرگز بالا نمی‌آید)."""
-    if not hotspot:
-        return {}
-    try:
-        return hotspot.summary()
-    except Exception:
-        return {}
-
-
-def apply_hotspot(cfg, state):
-    """اعمال کانفیگ هات‌اسپات سرور ({'enabled','ssid','pass'}) — فقط روی تغییر.
-    آینهٔ وضعیت در state['hotspot'] می‌نشیند تا صفحهٔ محلی آن را نشان دهد."""
-    if not hotspot:
-        return
-    try:
-        if isinstance(cfg, dict) and cfg:
-            ok = hotspot.apply(cfg)
-            if not ok:
-                err = hotspot_summary().get('error', '')
-                log(f'hotspot apply failed: {err}')
-                record_error('hotspot', f'apply failed: {err}')
-        state['hotspot'] = hotspot_summary()
-    except Exception as e:
-        log(f'hotspot error: {e}')
-        record_error('hotspot', f'{type(e).__name__}: {e}')
 
 
 def handle_wifi_cmd(cmd, reporter):
@@ -285,8 +253,7 @@ def handle_wifi_cmd(cmd, reporter):
     if action == 'scan':
         nets = wifi_scan()
         ssid, ip = wifi_current()
-        reporter.report(scan=nets, status='scanned', connected=ssid, ip=ip,
-                        hotspot=hotspot_summary())
+        reporter.report(scan=nets, status='scanned', connected=ssid, ip=ip)
         log(f'wifi scan: {len(nets)} networks')
     elif action == 'connect':
         ssid = str(cmd.get('ssid', ''))
@@ -296,8 +263,7 @@ def handle_wifi_cmd(cmd, reporter):
             record_error('wifi', f'connect {ssid}: {info}')
         reporter.report(status='connected' if ok else 'error',
                         connected=ssid if ok else '', ip=info if ok else '',
-                        error='' if ok else info,
-                        hotspot=hotspot_summary())
+                        error='' if ok else info)
 
 
 NET_ERRORS = (urllib.error.URLError, OSError, TimeoutError, ConnectionError)
@@ -457,10 +423,6 @@ def main():
         nonlocal was_offline
         was_offline = True
         try:
-            auto_hotspot_if_offline(note or 'no internet')
-        except Exception:
-            pass
-        try:
             if have_frame:
                 renderer.status(False, note)
             else:
@@ -479,28 +441,12 @@ def main():
                 except Exception:
                     pass
 
-    # ---------- هات‌اسپات + صفحهٔ محلی ----------
-    # اول از کانفیگ ذخیره‌شدهٔ قبلی بالا می‌آید (حتی بدون اینترنت/سرور)، تا
-    # همان موقع که ماژول به وای‌فای وصل نیست هم بتوان به آن وصل شد و
-    # وای‌فای تازه داد. خطا فقط لاگ می‌شود؛ چارت دست‌نخورده ادامه می‌دهد.
-    hs_state = {'hotspot': {}, 'version': '', 'started': time.time()}
-    if HOTSPOT_IMPORT_ERROR:
-        log(f'hotspot load failed — off: {HOTSPOT_IMPORT_ERROR}')
-    if hotspot:
-        try:
-            st = hotspot.ensure()
-            log(f'hotspot: enabled={int(bool(st.get("enabled")))} '
-                f'ssid={st.get("ssid") or "-"} ip={st.get("ip") or "-"}')
-        except Exception as e:
-            log(f'hotspot ensure failed: {e}')
-    hs_state['hotspot'] = hotspot_summary()
-    renderer.module_ip = module_ip_now()   # اگر هات‌اسپات بالا آمد، IP آن دیده شود
+    renderer.module_ip = module_ip_now()   # IP وای‌فای خانه روی LCD دیده شود
     hb_info = {
         'rev': updater.git_rev() if updater else '',
         'version': '',
         'started': time.time(),
         'wifi': {},
-        'hotspot': hs_state['hotspot'],
         'module': {},
     }
     try:
@@ -515,55 +461,8 @@ def main():
     except Exception as e:
         log(f'heartbeat off: {e}')
     _last_wifi_hb = time.time()
-    _last_auto_hs = [0.0]
 
-    def auto_hotspot_if_offline(note='no internet', check=True):
-        """اینترنت/آی‌پی نیست → خودش هات‌اسپات را با کانفیگ ذخیره‌شده روشن می‌کند."""
-        if not hotspot:
-            return
-        now = time.time()
-        if now - _last_auto_hs[0] < 60:
-            return
-        _last_auto_hs[0] = now
-        try:
-            if hotspot.status(force=True).get('enabled'):
-                return
-            if check:
-                # فقط وقتی واقعاً اینترنت/شبکه نیست؛ خرابی سرور به‌تنهایی کافی نیست
-                targets = [(api_host, 443), ('1.1.1.1', 53), ('8.8.8.8', 53)]
-                for host, port in targets:
-                    if not host:
-                        continue
-                    try:
-                        socket.create_connection((host, port), timeout=2).close()
-                        return
-                    except OSError:
-                        continue
-            ok = hotspot.force_on()
-            hb_info['hotspot'] = hotspot_summary()
-            hs_state['hotspot'] = hb_info['hotspot']
-            if ok:
-                log(f'hotspot auto-on ({note}): ssid='
-                    f'{hs_state["hotspot"].get("ssid") or "-"} '
-                    f'ip={hs_state["hotspot"].get("ip") or "-"}')
-            else:
-                err = hs_state['hotspot'].get('error', '')
-                log(f'hotspot auto-on failed: {err}')
-                record_error('hotspot', f'auto-on failed: {err}')
-        except Exception as e:
-            log(f'hotspot auto-on error: {e}')
-
-    if not wait_for_network(hosts=[api_host]):
-        auto_hotspot_if_offline('no network at boot', check=False)
-    if LOCAL_UI_IMPORT_ERROR:
-        log(f'local ui load failed — off: {LOCAL_UI_IMPORT_ERROR}')
-    if localui:
-        try:
-            localui.start(port=LOCAL_UI_PORT, state=hs_state)
-            log(f'local ui: http://{hs_state["hotspot"].get("ip") or "10.42.0.1"}'
-                f':{LOCAL_UI_PORT}')
-        except Exception as e:
-            log(f'local ui off: {e}')
+    wait_for_network(hosts=[api_host])
 
     # سلام اولیه — نمایش وضعیت سرور روی اسپلش
     try:
@@ -606,10 +505,6 @@ def main():
             # {'crypto': 'nobitex', 'iran': 'tgju'} — تا PWA بتواند عوضش کند.
             market.set_sources(data.get('sources') or {})
 
-            # ---- هات‌اسپات: SSID/رمز/روشن-خاموش از وب‌اپ (api=config) ----
-            apply_hotspot(data.get('hotspot'), hs_state)
-            hs_state['version'] = str(cfg.get('moduleRev') or hs_state.get('version') or '')
-            hb_info['hotspot'] = hs_state.get('hotspot') or {}
             hb_info['version'] = str(cfg.get('version') or '')
             hb_info['module'] = {'version': str(cfg.get('version') or '')}
             if time.time() - _last_wifi_hb >= HEARTBEAT_WIFI_EVERY:

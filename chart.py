@@ -426,12 +426,20 @@ def overlay_ohlc(candles, overlay):
     return out
 
 
-def overlay_colors(bg):
-    """رنگ کندل‌های نمودار دوم (بنفش/آبی) که با پس‌زمینه محو می‌شود
-    تا از کندل‌های اصلی سبز/قرمز خواناتر جدا باشد."""
-    def _fade(c, k=0.6):
-        return tuple(int(bg[i] * (1 - k) + c[i] * k) for i in range(3))
-    return _fade((170, 128, 255)), _fade((96, 112, 205))
+def overlay_colors(theme, fade=0.55):
+    """رنگ کندل‌های نمودار دوم = همان سبز/قرمز چارت اول، ولی محو‌تر
+    (به سمت پس‌زمینه) تا از کندل‌های اصلی جدا بماند.
+    ورودی theme دیکشنری تم است (bg/up/down)؛ اگر فقط رنگ پس‌زمینه داده شود
+    از سبز/قرمز پیش‌فرض استفاده می‌شود."""
+    if not isinstance(theme, dict):
+        theme = {'bg': theme, 'up': (0, 200, 120), 'down': (245, 82, 100)}
+    bg = theme.get('bg') or (0, 0, 0)
+    up = theme.get('up') or (0, 200, 120)
+    dn = theme.get('down') or (245, 82, 100)
+
+    def _fade(c):
+        return tuple(int(bg[i] * (1 - fade) + c[i] * fade) for i in range(3))
+    return _fade(up), _fade(dn)
 
 
 def overlay_last_price(overlay, fallback=0.0):
@@ -1424,7 +1432,7 @@ class ChartRenderer:
     # ---------- نمودار دوم مقایسه‌ای روی همان چارت ----------
     def _draw_overlay_compare(self, overlay, candles, y_of, px0, cx1, y0, y_bot, slot, cx0):
         """نمودار دوم را از اولین کندل مشترک (نرمال‌شده) روی اسکیل چارت اصلی
-        به‌صورت کندل‌های کم‌رنگ با رنگ متفاوت (بنفش/آبی) می‌کشد."""
+        به‌صورت کندل‌های کم‌رنگ با همان سبز/قرمز چارت اصلی می‌کشد."""
         if not isinstance(overlay, dict):
             return
         sym = str(overlay.get('symbol') or '')
@@ -1434,7 +1442,7 @@ class ChartRenderer:
         if not series:
             return
         t = self.theme
-        up_col, dn_col = overlay_colors(t['bg'])
+        up_col, dn_col = overlay_colors(t)
         bw = max(1, min(int(slot * 0.34), 12))
 
         def _c(v):
