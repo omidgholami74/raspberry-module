@@ -454,6 +454,202 @@ def overlay_last_price(overlay, fallback=0.0):
     return v if v > 0 else fallback
 
 
+# ---------------- سقف و کف (high/low) — نشانگر و قیمت روی هر نمودار ----------------
+def _px_num(c, key):
+    try:
+        return float(c.get(key) or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def overlay_extremes(candles, overlay):
+    """بالاترین و پایین‌ترین نقطهٔ نمودار دوم (همان هم‌ترازی overlay_ohlc).
+    خروجی: {'hi_i', 'hi', 'hi_y', 'lo_i', 'lo', 'lo_y'} یا None.
+    hi/lo قیمت واقعی خودِ نمودار دوم است و hi_y/lo_y مقدار نرمال‌شده روی
+    اسکیل چارت اصلی (برای مکان‌یابی نشانگر روی چارت)."""
+    if not isinstance(overlay, dict) or not candles or len(candles) < 2:
+        return None
+    raw = []
+    for c in (overlay.get('candles') or []):
+        try:
+            t = int(c.get('t') or 0)
+            cl = float(c.get('c') or 0)
+            op = float(c.get('o') or cl)
+            hi = float(c.get('h') or cl)
+            lo = float(c.get('l') or cl)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if t <= 0 or cl <= 0 or op <= 0:
+            continue
+        raw.append((t, op, max(hi, op, cl), min(lo, op, cl), cl))
+    if not raw:
+        return None
+    raw.sort(key=lambda x: x[0])
+    start_t = raw[0][0]
+    base_i = None
+    for i, c in enumerate(candles):
+        try:
+            ct = int(c.get('t') or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if ct >= start_t:
+            base_i = i
+            break
+    if base_i is None:
+        return None
+    try:
+        mb = float(candles[base_i].get('c') or 0)
+        base_t = int(candles[base_i].get('t') or 0)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if mb <= 0:
+        return None
+    j = 0
+    while j + 1 < len(raw) and raw[j + 1][0] <= base_t:
+        j += 1
+    o0 = raw[j][4]
+    if o0 <= 0:
+        return None
+    ratio = mb / o0
+    hi_raw = lo_raw = 0.0
+    hi_i = lo_i = base_i
+    for i in range(base_i, len(candles)):
+        try:
+            t = int(candles[i].get('t') or 0)
+        except (TypeError, ValueError, AttributeError):
+            t = 0
+        while j + 1 < len(raw) and raw[j + 1][0] <= t:
+            j += 1
+        cur = raw[j]
+        if cur[2] > hi_raw:
+            hi_raw, hi_i = cur[2], i
+        if lo_raw <= 0 or cur[3] < lo_raw:
+            lo_raw, lo_i = cur[3], i
+    return {'hi_i': hi_i, 'hi': hi_raw, 'hi_y': hi_raw * ratio,
+            'lo_i': lo_i, 'lo': lo_raw, 'lo_y': lo_raw * ratio}
+
+
+def price_extremes(candles, overlay=None, candle_like=True):
+    """نقاط سقف/کف هر سری برای برچسب‌گذاری روی چارت.
+    خروجی لیستی از dict با کلیدهای who ('main'|'ov')، hi_i/hi/hi_y و
+    lo_i/lo/lo_y. برای دو نمودارِ روی‌هم، هر دو سری می‌آیند پس بالاترین و
+    پایین‌ترین نقطهٔ مجموع هم بین آن‌ها مشخص است. در چارت خطی/ناحیه‌ای
+    سقف/کف از بستن‌ها گرفته می‌شود (نقطهٔ واقعاً رسم‌شده)."""
+    out = []
+    if not candles:
+        return out
+    kh, kl = ('h', 'l') if candle_like else ('c', 'c')
+    hi_i = max(range(len(candles)), key=lambda i: _px_num(candles[i], kh))
+    lo_i = min(range(len(candles)), key=lambda i: _px_num(candles[i], kl))
+    hi = _px_num(candles[hi_i], kh)
+    lo = _px_num(candles[lo_i], kl)
+    if hi > 0 and lo > 0:
+        out.append({'who': 'main', 'hi_i': hi_i, 'hi': hi, 'hi_y': hi,
+                    'lo_i': lo_i, 'lo': lo, 'lo_y': lo})
+    ov = overlay_extremes(candles, overlay)
+    if ov:
+        out.append(dict(ov, who='ov'))
+    return out
+
+
+def _box_hit(a, boxes):
+    return any(a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+               for b in boxes)
+
+
+def draw_hl_marks(r, t, candles, overlay, x_at, y_at, x_lo, x_hi, y_lo, y_hi,
+                  size, candle_like=True, reserved=None):
+    """برچسب سقف/کف (بالاترین/پایین‌ترین نقطه) با قیمت روی ناحیهٔ رسم.
+    x_at(i) مرکز افقی کندل i و y_at(v) جای عمودی قیمت روی اسکیل چارت است.
+    محدودهٔ مجاز برچسب‌ها [x_lo..x_hi] × [y_lo..y_hi] داخل ناحیهٔ رسم است.
+    برچسب نمودار دوم (در صورت وجود) با رنگ و نام خودش کنار نقطهٔ خودش می‌آید."""
+    ex = price_extremes(candles, overlay, candle_like=candle_like)
+    if not ex:
+        return
+    d = r.d
+    x_lo, x_hi = int(x_lo), int(x_hi)
+    y_lo, y_hi = int(y_lo), int(y_hi)
+    if x_hi - x_lo < 24 or y_hi - y_lo < 16:
+        return
+    maxw = x_hi - x_lo
+    pad_x, pad_y = 3, 2
+    ov_on = any(e.get('who') == 'ov' for e in ex)
+    ov_sym = ''
+    if ov_on and isinstance(overlay, dict):
+        ov_sym = str(overlay.get('symbol') or '').upper()[:6]
+    ov_col = t.get('bb') or (180, 120, 255)
+    placed = []
+    reserved = [b for b in (reserved or []) if b]
+    base_sz = max(6, int(size))
+    for ent in ex:
+        ov = ent.get('who') == 'ov'
+        for kind in ('hi', 'lo'):
+            i = ent[kind + '_i']
+            val = ent[kind]
+            vy = ent[kind + '_y']
+            try:
+                x = int(x_at(i))
+                y = int(y_at(vy))
+            except Exception:
+                continue
+            x = max(x_lo, min(x_hi, x))
+            y = max(y_lo, min(y_hi, y))
+            col = ov_col if ov else (t['up'] if kind == 'hi' else t['down'])
+            tag = 'H ' if kind == 'hi' else 'L '
+            txt = ((ov_sym + ' ') if (ov and ov_sym) else '') + tag + fmt_price(val)
+            sz = base_sz
+            tw = int(d.textlength(txt, font=r.fonts.get(sz, True)))
+            while tw + pad_x * 2 > maxw and sz > 6:
+                sz -= 1
+                tw = int(d.textlength(txt, font=r.fonts.get(sz, True)))
+            bw = min(maxw, tw + pad_x * 2)
+            bh = sz + pad_y * 2 + 1
+            # نشانگر کوچک روی خودِ نقطهٔ سقف/کف
+            if kind == 'hi':
+                tri = [(x - 3, max(y_lo, y - 6)), (x + 3, max(y_lo, y - 6)),
+                       (x, max(y_lo, y - 1))]
+                cands = [(x - bw // 2, y - 8 - bh), (x - bw // 2, y + 8)]
+            else:
+                tri = [(x - 3, min(y_hi, y + 6)), (x + 3, min(y_hi, y + 6)),
+                       (x, min(y_hi, y + 1))]
+                cands = [(x - bw // 2, y + 8), (x - bw // 2, y - 8 - bh)]
+            cands += [(x + 5, y - bh // 2), (x - 5 - bw, y - bh // 2)]
+            # اگر نواحی پرشده (عنوان/قیمت درشت/آلارم) جلوی حالت‌های نزدیک را
+            # گرفتند، کمی دورتر از نقطه امتحان می‌شود
+            for k in (1, 2, 3):
+                if kind == 'hi':
+                    cands.append((x - bw // 2, y - 8 - bh * (k + 1) - 2 * k))
+                    cands.append((x - bw // 2, y + 8 + k * (bh + 2)))
+                else:
+                    cands.append((x - bw // 2, y + 8 + k * (bh + 2)))
+                    cands.append((x - bw // 2, y - 8 - bh * (k + 1) - 2 * k))
+            try:
+                d.polygon(tri, fill=col)
+            except Exception:
+                pass
+            box = None
+            for bx, by in cands:
+                bx = int(max(x_lo, min(x_hi - bw, bx)))
+                by = int(max(y_lo, min(y_hi - bh, by)))
+                b = (bx, by, bx + bw, by + bh)
+                if _box_hit(b, reserved) or _box_hit(b, placed):
+                    continue
+                box = b
+                break
+            if box is None:
+                bx, by = cands[0]
+                bx = int(max(x_lo, min(x_hi - bw, bx)))
+                by = int(max(y_lo, min(y_hi - bh, by)))
+                box = (bx, by, bx + bw, by + bh)
+            bx, by, bx2, by2 = box
+            try:
+                d.rounded_rectangle(box, radius=2, fill=t['tag_bg'], outline=col, width=1)
+            except Exception:
+                d.rectangle(box, fill=t['tag_bg'], outline=col)
+            r._text((bx + pad_x, (by + by2) // 2), txt, sz, col, True, 'lm')
+            placed.append(box)
+
+
 # ---------------- تاریخ شمسی (پورت jalaali-js — هم‌قرارداد با بک‌اند) ----------------
 def tdiv(a: int, b: int) -> int:
     """تقسیم صحیح با گرد کردن به سمت صفر (سازگار با tdiv بک‌اند)."""
@@ -702,6 +898,8 @@ class ChartRenderer:
         self._last_price_y = None   # ارتفاع خط قیمت لحظه‌ای (برای حالت callout)
         self.module_ip = ''         # IP ماژول — کنار ساعت/LIVE در فوتر نمایش داده می‌شود
         self._footer_right_x0 = self.W  # شروع متن راست فوتر (برای پاک‌سازی کامل در status)
+        self._hl_geo = None          # هندسهٔ ناحیهٔ رسم برای برچسب سقف/کف
+        self._reserved = []          # نواحی پرشده (عنوان/قیمت/آلارم) برای جلوگیری از تداخل برچسب
 
     # ---------- ابزار داخلی ----------
     def _mark(self, rect):
@@ -833,6 +1031,7 @@ class ChartRenderer:
         self.d.rectangle([sym_w, cy - tag_h // 2, sym_w + bw, cy + tag_h // 2],
                          fill=t['tag_bg'], outline=t['sep'])
         self._text((sym_w + 6, cy), iv, tf_size, t['accent'], True, 'lm')
+        self._reserved.append((x0, y0, int(sym_w + bw + 8), int(cy + tag_h // 2 + 3)))
         self._mark((x0, y0, min(x1, int(sym_w + bw + 10)), cy + tag_h // 2 + 2))
 
     # ---------- چارت قیمت ----------
@@ -1110,7 +1309,35 @@ class ChartRenderer:
 
         self.d.rectangle([x0, y0, x1 - 1, y1 - 1], outline=t['sep'])
         self.d.line([(px1, y0), (px1, y1 - 1)], fill=t['sep'])
+        # هندسه برای برچسب سقف/کف (در render بعد از عنوان/قیمت/آلارم کشیده می‌شود)
+        self._hl_geo = {'y0': y0, 'y_bot': y_bot, 'px0': px0, 'cx1': cx1,
+                        'cx0': cx0, 'slot': slot, 'lo': lo, 'hi': hi,
+                        'candles': candles, 'overlay': overlay,
+                        'candle_like': candle_like}
         self._mark(rect)
+
+    # ---------- برچسب سقف و کف روی چارت (حالت تکی) ----------
+    def _draw_price_extremes(self):
+        geo = getattr(self, '_hl_geo', None)
+        if not geo:
+            return
+        t = self.theme
+        fs = getattr(self, '_fs', {}) or {}
+        size = max(7, int(10 * scale(None, fs.get('axis', 100))))
+        y0, y_bot = geo['y0'], geo['y_bot']
+        lo, hi = geo['lo'], geo['hi']
+        ph = max(1, y_bot - y0)
+
+        def y_at(v):
+            return y_bot - (v - lo) / (hi - lo) * ph
+
+        def x_at(i):
+            return geo['cx0'] + i * geo['slot']
+
+        draw_hl_marks(self, t, geo['candles'], geo['overlay'], x_at, y_at,
+                      geo['px0'] + 1, geo['cx1'] - 1, y0 + 1, y_bot - 1,
+                      size, candle_like=geo['candle_like'],
+                      reserved=getattr(self, '_reserved', []))
 
     # ---------- پنل ولوم ----------
     def _draw_volume(self, rect, candles):
@@ -1331,6 +1558,10 @@ class ChartRenderer:
                 osize -= 2
             self._text((rx, ov_y), ov_txt, osize, ov_col, True, 'rm')
             mark_bot = max(mark_bot, int(ov_y + osize * 0.65))
+            self._reserved.append((int(rx - max(w, self.d.textlength(ov_txt, font=self.fonts.get(osize, True))) - 16),
+                                   y0, int(rx + 2), mark_bot))
+        else:
+            self._reserved.append((int(rx - w - cw - 18), y0, int(rx + 2), int(mark_bot)))
 
         self._mark((int(rx - w - cw - 30), y0, int(rx + 2), mark_bot))
 
@@ -1347,6 +1578,7 @@ class ChartRenderer:
         while ts > 8 and self.d.textlength(msg, font=self.fonts.get(ts, True)) > (x1 - x0 - 20):
             ts -= 1
         self._text(((x0 + x1) // 2, y0 + h // 2), msg, ts, fg, True, 'mm')
+        self._reserved.append((x0, y0, x1, y0 + h))
         self._mark((x0, y0, x1, y0 + h))
 
     # ---------- فوتر ----------
@@ -1494,6 +1726,7 @@ class ChartRenderer:
             self.d.rectangle([x - 2, ty - 8, x + w + 4, ty + 8], fill=bg)
             self._text((x, ty), txt, size, col, True, 'lm')
             ty += size + 7
+        self._reserved.append((x0, y0, min(x1, x0 + 220), ty))
         self._mark((x0, y0, min(x1, x0 + 220), ty))
 
     # ---------- رندر کامل ----------
@@ -1502,6 +1735,8 @@ class ChartRenderer:
         ts = ts or int(_t.time())
 
         self._pane_feeds = panes or {}
+        self._hl_geo = None
+        self._reserved = []
         layout = cfg.get('layout', 'single')
 
         # ضریب فونت قیمت — قبل از _layout تا هدر هم متناسب بلند شود
@@ -1614,6 +1849,8 @@ class ChartRenderer:
                 self._draw_price_corner(price_rect, price, chg,
                                         cfg.get('priceStyle', 'chart'),
                                         overlay=(overlay if isinstance(overlay, dict) else None))
+            # سقف/کف روی خود چارت — بعد از عنوان/قیمت/آلارم تا برچسب سالم بماند
+            self._draw_price_extremes()
             y += L['price']
             if L['vol']:
                 self._draw_volume((0, y, self.W, y + L['vol']), data)

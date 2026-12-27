@@ -30,7 +30,8 @@ class MiniChart:
         # ایمپورت تنبل (مانند fmt_price) تا حلقهٔ ایمپورت ایجاد نشود
         from chart import (alert_phase, axis_gap, hex_to_rgb, iran_clock, scale,
                            overlay_trim_main, overlay_points, overlay_valid_points,
-                           overlay_last_price, overlay_ohlc, overlay_colors)
+                           overlay_last_price, overlay_ohlc, overlay_colors,
+                           draw_hl_marks)
         fonts = fonts or {}
         pane_ind = pane_ind or {}
 
@@ -313,6 +314,12 @@ class MiniChart:
         if alert:
             self.r._text((x0 + pad, (gy0 + 9) if ov_txt else (row_y)), 'ALERT', 9,
                          ph['edge'], True, 'lm')
+
+        # سقف/کف هر سری روی خود پنل (حتی در حالت چندتایی و نمودار دوم روی‌هم)
+        draw_hl_marks(self.r, t, candles, overlay,
+                      lambda i: gx0 + i * slot + slot / 2, Y,
+                      gx0 + 1, gx1 - 1, gy0 + 1, gy1 - 1, pax_size,
+                      candle_like=chart_type in ('candles', 'heikin'))
 
         # محور X — نوار تاریخ/زمان پایین پنل (شمسی یا میلادی از کانفیگ)
         if date_h:
