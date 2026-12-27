@@ -884,7 +884,10 @@ def main():
             # فرمان آپدیت (check/install از وب‌اپ) — هر ts فقط یک بار اجرا می‌شود
             ucmd = data.get('updateCmd') or {}
             uts = float(ucmd.get('ts') or 0)
-            if ucmd.get('cmd') and uts > _last_update_ts and (time.time() - uts) < 120:
+            # سن فرمان با ساعت سرور سنجیده می‌شود (ماژول RTC ندارد و ساعتش
+            # ممکن است عقب/جلو باشد؛ وگرنه فرمان تازه دور ریخته می‌شد)
+            now_s = float(data.get('serverTime') or time.time())
+            if ucmd.get('cmd') and uts > _last_update_ts and (now_s - uts) < 120:
                 _last_update_ts = uts
                 act = str(ucmd.get('cmd'))
                 log(f'update command: {act}')
@@ -893,7 +896,7 @@ def main():
                     continue
                 res = {}
                 try:
-                    _ran, res = updater.run_cmd(ucmd, update_reporter)
+                    _ran, res = updater.run_cmd(ucmd, update_reporter, now=now_s)
                     res = res or {}
                     log(f'update {act}: {res.get("status")} — {res.get("message", "")[:120]}')
                 except Exception as e:
@@ -901,7 +904,7 @@ def main():
                     record_error('updater', f'{act}: {type(e).__name__}: {e}')
                     try:
                         update_reporter.report(status='error', message=f'{type(e).__name__}: {e}'[:300],
-                                               rev=updater.git_rev())
+                                               rev=updater.git_rev(), cmd_ts=uts)
                     except Exception:
                         pass
                 if (res or {}).get('status') == 'error':

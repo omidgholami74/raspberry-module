@@ -663,13 +663,14 @@ class UpdateReporter:
     def __init__(self, base_url):
         self.base = base_url.rstrip('/')
 
-    def report(self, status='', message='', rev='', from_rev=''):
+    def report(self, status='', message='', rev='', from_rev='', cmd_ts=0):
         body = json.dumps({
             'action': 'report',
             'status': status[:20],
             'message': message[:300],
             'rev': rev[:16],
             'from': from_rev[:16],
+            'cmdTs': float(cmd_ts or 0),
         }).encode('utf-8')
         req = urllib.request.Request(
             f'{self.base}/index.php?api=update', data=body, method='POST',
@@ -681,18 +682,22 @@ class UpdateReporter:
             return None
 
 
-def run_cmd(cmd, reporter, age_s=120):
+def run_cmd(cmd, reporter, age_s=120, now=None):
     """اجرای فرمان آپدیت دریافتی از poll سرور:
     poll → {'updateCmd': {'cmd': 'check'|'install', 'ts': ...}}
     هر فرمان فقط یک بار اجرا می‌شود (فقط اگر ts جدید باشد) و نتیجه
-    بلافاصله با UpdateReporter به سرور گزارش می‌شود.
+    بلافاصله با UpdateReporter به سرور گزارش می‌شود (همراه با cmdTs تا
+    وب‌اپ نتیجه را به همان فرمان نسبت دهد).
+    now = ساعت سرور (serverTime پاسخ poll)؛ ساعت ماژول بدون RTC ممکن است
+    غلط باشد و نباید مبنای سنجش سن فرمان باشد.
     خروجی: (cmd_that_ran_or_None, result_dict)
     """
     action = str((cmd or {}).get('cmd') or '').strip()
     ts = float((cmd or {}).get('ts') or 0)
     if not action or action not in ('check', 'install', 'rollback') or not ts:
         return None, None
-    if ts < (time.time() - age_s):
+    ref_now = time.time() if now is None else float(now)
+    if ts < (ref_now - age_s):
         return None, None   # فرمان قدیمی — نادیده بگیر
     try:
         if action == 'check':
@@ -705,7 +710,8 @@ def run_cmd(cmd, reporter, age_s=120):
         res = dict(status='error', message=f'{type(e).__name__}: {e}'[:300], rev=git_rev())
     try:
         reporter.report(status=res.get('status', ''), message=res.get('message', ''),
-                        rev=res.get('rev', ''), from_rev=res.get('from_rev', ''))
+                        rev=res.get('rev', ''), from_rev=res.get('from_rev', ''),
+                        cmd_ts=ts)
     except Exception:
         pass
     return action, res
