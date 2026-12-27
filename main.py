@@ -62,12 +62,16 @@ else:
     TETHER_IMPORT_ERROR = ''
 
 USER_AGENT = 'CryptoChart-Pi/1.0'
-POLL_WAIT = 45          # سرور تا ۱۵ ثانیه نگه می‌دارد + زمان دریافت فید؛ حاشیهٔ امن
+# سرور در مسیر سبک حداکثر ~۱ ثانیه نگه می‌دارد؛ تایم‌اوت کوتاه یعنی اتصال
+# گیرکرده (وای‌فای ضعیف) حلقه را ۴۵ ثانیه قفل نمی‌کند و بازیابی سریع است.
+POLL_WAIT = 12
 RETRY_BASE = 2          # خطاهای کوتاه سریع جبران شوند (چارت روی صفحه می‌ماند)
 RETRY_MAX = 15
 PANE_BUDGET = 12        # سقف زمان فچ پنل‌های چندچارت در هر سیکل (ثانیه)
-HEARTBEAT_EVERY = 5     # ثانیه — ضربان مستقل از poll/چارت؛ وب‌اپ همیشه «آنلاین» ببیند
+HEARTBEAT_EVERY = 8     # ثانیه — ضربان مستقل از poll/چارت؛ وب‌اپ همیشه «آنلاین» ببیند
+HEARTBEAT_MAX_INFLIGHT = 2   # ضربه‌های گیرکرده (DNS/وای‌فای) انبار نشوند
 HEARTBEAT_WIFI_EVERY = 30
+OFFLINE_GRACE_FAILS = 2      # یک خطای گذرا نباید فوراً نشانگر قرمز بدهد
 IRAN_TZ_OFFSET = 3 * 3600 + 1800   # Asia/Tehran = UTC+03:30 (بدونdst)
 
 # حلقهٔ خطاهای ماژول — در هر ضربان به سرور می‌رود تا در پنل باگ‌ها دیده شود
@@ -119,6 +123,13 @@ class ApiClient:
         self.base = base_url.rstrip('/')
         self.timeout = timeout
 
+    @staticmethod
+    def _retryable(e):
+        """خطای شبکهٔ گذرا؟ (HTTPError پاسخ سرور است نه قطعی → تکرار نشود)"""
+        if isinstance(e, urllib.error.HTTPError):
+            return False
+        return is_transient_net_error(e) or isinstance(e, NET_ERRORS)
+
     def _fetch(self, url, timeout):
         req = urllib.request.Request(url, headers={
             'User-Agent': USER_AGENT,
@@ -131,9 +142,9 @@ class ApiClient:
                     raw = r.read().decode('utf-8', 'replace')
                 break
             except Exception as e:
-                # قطعی ناگهانی TLS یک بار دوباره زده می‌شود؛ تایم‌اوت نه
-                if attempt == 0 and is_transient_net_error(e):
-                    time.sleep(0.5)
+                # قطعی گذرای TLS/شبکه (وای‌فای ضعیف) یک بار سریع دوباره زده می‌شود
+                if attempt == 0 and self._retryable(e):
+                    time.sleep(0.4)
                     continue
                 raise
         try:
@@ -163,8 +174,17 @@ class ApiClient:
             f'{self.base}/index.php?api=ping', data=body, method='POST',
             headers={'User-Agent': USER_AGENT, 'Accept': 'application/json',
                      'Content-Type': 'application/json', 'Connection': 'close'})
-        with urllib.request.urlopen(req, timeout=6) as r:
-            raw = r.read().decode('utf-8', 'replace') or '{}'
+        for attempt in (0, 1):
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    raw = r.read().decode('utf-8', 'replace') or '{}'
+                break
+            except Exception as e:
+                # یک قطعی گذرای وای‌فای نباید یک ضربان کامل را از دست بدهد
+                if attempt == 0 and self._retryable(e):
+                    time.sleep(0.4)
+                    continue
+                raise
         j = json.loads(raw)
         return j if isinstance(j, dict) else {}
 
@@ -217,13 +237,38 @@ def build_heartbeat(info):
 
 
 def _heartbeat_loop(api, stop_evt, info):
-    """ضربان مستقل از حلقهٔ چارت: هر باگ/کندی فید یا رندر، اتصال را قطع نمی‌کند."""
-    while not stop_evt.is_set():
+    """ضربان مستقل از حلقهٔ چارت: هر باگ/کندی فید یا رندر، اتصال را قطع نمی‌کند.
+
+    هر ضربه در ترد جداگانه فرستاده می‌شود تا یک DNS/اتصال گیرکرده (که
+    تایم‌اوت سوکت شاملش نمی‌شود) نتواند همهٔ ضربان‌های بعدی را بخواباند؛
+    حداکثر دو ضربهٔ هم‌زمان تا تردها انبار نشوند.
+    """
+    if not hasattr(api, 'ping'):
+        return
+    lock = threading.Lock()
+    active = [0]
+
+    def beat():
         try:
-            if hasattr(api, 'ping'):
-                api.ping(build_heartbeat(info))
+            api.ping(build_heartbeat(info))
         except Exception:
             pass
+        finally:
+            with lock:
+                active[0] -= 1
+
+    while not stop_evt.is_set():
+        with lock:
+            can = active[0] < HEARTBEAT_MAX_INFLIGHT
+            if can:
+                active[0] += 1
+        if can:
+            try:
+                threading.Thread(target=beat, name='heartbeat-ping',
+                                 daemon=True).start()
+            except Exception:
+                with lock:
+                    active[0] -= 1
         stop_evt.wait(HEARTBEAT_EVERY)
 
 
@@ -401,6 +446,7 @@ def main():
     # ---------- حلقهٔ اصلی ----------
     version = 0
     retry = 0
+    fail_streak = 0         # خطاهای پشت‌سرهمِ poll — یک خطای گذرا نشانگر را قرمز نکند
     last_ok = 0.0           # زمان آخرین فریم سالم (مبنای نشانگر وضعیت)
     have_frame = False      # آیا چارتی روی صفحه هست؟
     was_offline = False
@@ -419,9 +465,15 @@ def main():
         return w + random.uniform(0, 0.9)
 
     def offline_notice(note=''):
-        """قطعی موقت: چارت قبلی روی صفحه می‌ماند؛ فقط نشانگر قرمز می‌شود."""
-        nonlocal was_offline
+        """قطعی موقت: چارت قبلی روی صفحه می‌ماند؛ فقط نشانگر قرمز می‌شود.
+        یک خطای گذرا (وای‌فای) که با تلاش مجدد جبران می‌شود، نشانگر را
+        فوراً OFFLINE نمی‌کند؛ بعد از OFFLINE_GRACE_FAILS خطای پشت‌سرهم قرمز شود.
+        """
+        nonlocal was_offline, fail_streak
         was_offline = True
+        fail_streak += 1
+        if have_frame and fail_streak < OFFLINE_GRACE_FAILS:
+            return
         try:
             if have_frame:
                 renderer.status(False, note)
@@ -430,12 +482,12 @@ def main():
         except Exception:
             pass
 
-    def pause(seconds):
+    def pause(seconds, show_offline=True):
         """خواب بین تلاش‌ها با به‌روزرسانی نشانگر — چارت دست‌نخورده می‌ماند."""
         end = time.time() + seconds
         while running and time.time() < end:
             time.sleep(0.5)
-            if have_frame:
+            if have_frame and show_offline:
                 try:
                     renderer.status(False, f'{int(time.time() - last_ok)}s')
                 except Exception:
@@ -478,6 +530,7 @@ def main():
         try:
             data = api.poll(version)
             retry = 0
+            fail_streak = 0
             if was_offline:
                 log('connection restored')
                 was_offline = False
@@ -885,7 +938,7 @@ def main():
                 log(f'HTTP {code} from {api.base} — خطای سمت سرور — retry in {int(wait_s)}s')
                 record_error('server', f'HTTP {code} from {api.base}')
                 offline_notice(f'HTTP {code}')
-            pause(wait_s)
+            pause(wait_s, show_offline=fail_streak >= OFFLINE_GRACE_FAILS)
         except Exception as e:
             wait_s = next_wait()
             retry += 1
@@ -906,7 +959,8 @@ def main():
                         have_frame = False
                 except Exception:
                     pass
-            pause(wait_s)
+            pause(wait_s, show_offline=(fail_streak >= OFFLINE_GRACE_FAILS
+                                         and isinstance(e, NET_ERRORS)))
 
     try:
         hb_stop.set()

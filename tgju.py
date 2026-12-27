@@ -27,6 +27,7 @@ import calendar
 import datetime
 import json
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -120,6 +121,9 @@ SKIP_SLUGS = {'EDIT'}
 
 # ------------------------- ابزار HTTP و کش -------------------------
 _CACHE = {}
+# صفحهٔ اصلی ~۱.۵ مگابایت است؛ اگر دو بخش (قیمت و کندل) هم‌زمان کش را miss
+# کنند، بدون قفل هر دو دانلود می‌شدند و روی Pi Zero چرخه را کند می‌کردند.
+_PAGE_LOCK = threading.Lock()
 
 
 class TgjuError(Exception):
@@ -322,7 +326,13 @@ def _page(url, key, force=False):
         hit = _cache_get(key)
         if hit is not _MISS:
             return hit
-    return _cache_put(key, PAGE_TTL, http_text(url, PAGE_TIMEOUT))
+    with _PAGE_LOCK:
+        # شاید درخواست هم‌زمان دیگری همین الان صفحه را گرفته باشد
+        if not force:
+            hit = _cache_get(key)
+            if hit is not _MISS:
+                return hit
+        return _cache_put(key, PAGE_TTL, http_text(url, PAGE_TIMEOUT))
 
 
 def get_main_symbols(force=False):

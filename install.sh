@@ -76,7 +76,7 @@ if [ -z "$UPDATE_ONLY" ]; then
   # چارت مشکلی ندارد.
   # نکته: نام بسته در دبیان/رزبیان «wpasupplicant» است، نه «wpa_supplicant»;
   # بستهٔ ناموجود هم نباید بقیهٔ نصب را متوقف کند (تک‌تک نصب می‌کنیم).
-  for pkg in network-manager wpasupplicant; do
+  for pkg in network-manager wpasupplicant iw; do
     apt-get install -y -qq "$pkg" 2>/dev/null \
       || echo "    ($pkg نصب نشد — ادامه می‌دهیم؛ فقط Wi-Fi آن قابلیت را ندارد)"
   done
@@ -199,6 +199,52 @@ EOF
   fi
 fi
 
+# ---------- پایدارسازی وای‌فای (power-save) ----------
+# power-save کارت وای‌فای Pi Zero باعث قطع‌های کوتاه و خطای DNS می‌شود که
+# ماژول را «آفلاین» نشان می‌دهد در حالی که به وای‌فای وصل است. اینجا خاموش
+# می‌شود: تنظیم NetworkManager + یک یونیت ساده برای بوت‌های بعدی (حتی بدون NM).
+if [ -d /etc/NetworkManager ]; then
+  mkdir -p /etc/NetworkManager/conf.d
+  cat > /etc/NetworkManager/conf.d/cryptochart-wifi.conf <<'EOF'
+# CryptoChart — قطع‌های کوتاه power-save باعث خطای DNS و آفلاین‌شدن چارت می‌شد
+[connection]
+wifi.powersave = 2
+EOF
+fi
+for dev in /sys/class/net/wlan*; do
+  [ -e "$dev" ] || continue
+  if command -v iw >/dev/null 2>&1; then
+    iw dev "$(basename "$dev")" set power_save off 2>/dev/null || true
+  fi
+done
+cat > /etc/systemd/system/cryptochart-wifi.service <<'EOF'
+[Unit]
+Description=CryptoChart - disable Wi-Fi power save (prevents short drops)
+After=network.target
+Before=network-online.target cryptochart.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do n=0; for d in /sys/class/net/wlan*; do [ -e "$d" ] || continue; n=1; iw dev "$(basename "$d")" set power_save off 2>/dev/null || true; done; [ "$n" = 1 ] && break; sleep 1; done; exit 0'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# ---------- DNS جایگزین (اختیاری) ----------
+# اگر netfix.sh هست، فقط DNS جایگزین را اضافه کن (بدون ری‌استارت اتصال وای‌فای).
+if [ -d /etc/NetworkManager ] && command -v nmcli >/dev/null 2>&1; then
+  CON_NOW="$(nmcli -t -f NAME connection show --active 2>/dev/null | head -1)"
+  if [ -n "$CON_NOW" ]; then
+    CUR_DNS="$(nmcli -g ipv4.dns connection show "$CON_NOW" 2>/dev/null | tr ',' ' ')"
+    case " $CUR_DNS " in
+      *" 1.1.1.1 "*) : ;;
+      *) nmcli connection modify "$CON_NOW" +ipv4.dns "1.1.1.1 9.9.9.9" 2>/dev/null || true ;;
+    esac
+  fi
+fi
+
 echo "==> writing systemd service ..."
 cat > /etc/systemd/system/cryptochart.service <<EOF
 [Unit]
@@ -226,6 +272,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
+systemctl enable cryptochart-wifi.service 2>/dev/null || true
+systemctl start cryptochart-wifi.service 2>/dev/null || true
 systemctl enable cryptochart.service
 systemctl restart cryptochart.service
 
