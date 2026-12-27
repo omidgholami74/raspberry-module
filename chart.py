@@ -893,6 +893,7 @@ class ChartRenderer:
         self._dirty = None
         self._axis_w = 56
         self._price_scale = 1.0   # ضریب اندازهٔ فونت قیمت (از کانفیگ priceFont)
+        self._hl_scale = 1.3      # ضریب اندازهٔ برچسب سقف/کف (از کانفیگ hlFont)
         self._alert_active = False  # آلارم بازهٔ قیمتی فعال است؟
         self._blink = True          # فاز چشمک آلارم (اولین فاز: قرمز)
         self._last_price_y = None   # ارتفاع خط قیمت لحظه‌ای (برای حالت callout)
@@ -1323,7 +1324,7 @@ class ChartRenderer:
             return
         t = self.theme
         fs = getattr(self, '_fs', {}) or {}
-        size = max(7, int(10 * scale(None, fs.get('axis', 100))))
+        size = max(7, int(round(10 * getattr(self, '_hl_scale', 1.3))))
         y0, y_bot = geo['y0'], geo['y_bot']
         lo, hi = geo['lo'], geo['hi']
         ph = max(1, y_bot - y0)
@@ -1658,6 +1659,7 @@ class ChartRenderer:
                     ind_params=ipn,
                     fonts=fs,
                     price_scale=getattr(self, '_price_scale', 1.0),
+                    hl_scale=getattr(self, '_hl_scale', 1.3),
                     x_cal=cfg.get('xAxisCal') or 'jalali',
                     overlay=feed.get('overlay') or None)
 
@@ -1741,6 +1743,8 @@ class ChartRenderer:
 
         # ضریب فونت قیمت — قبل از _layout تا هدر هم متناسب بلند شود
         self._price_scale = max(0.6, min(3.0, (cfg.get('priceFont') or 100) / 100.0))
+        # ضریب برچسب قیمت سقف/کف — پیش‌فرض ۱۳۰٪ (کمی بزرگ‌تر از قبل)
+        self._hl_scale = max(0.6, min(3.0, (cfg.get('hlFont') or 130) / 100.0))
         # اندازهٔ نسبی فونت‌های تاریخ/نام/تایم‌فریم/محور/تیتر (٪)
         fsc = cfg.get('fontScales') or {}
         self._fs = {

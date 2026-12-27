@@ -22,7 +22,7 @@ class MiniChart:
     def draw(self, rect, candles, symbol, interval, chart_type, price, change_pct, stale,
              alert=False, mark_from=0.0, mark_to=0.0, mark_color='', marks_list=None,
              trend_lines=None, pane_ind=None, ind_params=None, fonts=None,
-             price_scale=1.0, x_cal='jalali', overlay=None):
+             price_scale=1.0, x_cal='jalali', overlay=None, hl_scale=1.3):
         d = self.r.d
         t = self.r.theme
         x0, y0, x1, y1 = rect
@@ -316,9 +316,10 @@ class MiniChart:
                          ph['edge'], True, 'lm')
 
         # سقف/کف هر سری روی خود پنل (حتی در حالت چندتایی و نمودار دوم روی‌هم)
+        hl_sz = max(7, int(round(pax_size * max(0.6, min(3.0, float(hl_scale or 1.3))))))
         draw_hl_marks(self.r, t, candles, overlay,
                       lambda i: gx0 + i * slot + slot / 2, Y,
-                      gx0 + 1, gx1 - 1, gy0 + 1, gy1 - 1, pax_size,
+                      gx0 + 1, gx1 - 1, gy0 + 1, gy1 - 1, hl_sz,
                       candle_like=chart_type in ('candles', 'heikin'))
 
         # محور X — نوار تاریخ/زمان پایین پنل (شمسی یا میلادی از کانفیگ)
