@@ -624,7 +624,7 @@ def main():
                     pf_to = int(pf.get('rangeTo') or 0)
                     pane_tasks[key] = psym
                     submit(('pfeed', key), lambda s=psym, iv=piv, f=pf_from, t=pf_to:
-                           unpack_feed(market.feed(s, iv, min(60, limit), f, t)))
+                           unpack_feed(market.feed(s, iv, limit, f, t)))
                     submit(('pquote', key), lambda s=psym: market.quote(s))
                     # نمودار دوم مستقل همین پنل (هر پنل کلید overlay خودش را دارد)
                     pcfg = key_cfg.get(key) or {}
@@ -634,7 +634,7 @@ def main():
                             and posym.upper() != psym.upper()):
                         pane_overlay_cfg[key] = posym
                         submit(('poverlay', key), lambda s=posym, iv=piv:
-                               unpack_feed(market.feed(s, iv, min(60, limit), 0, 0)))
+                               unpack_feed(market.feed(s, iv, limit, 0, 0)))
                         submit(('poquote', key), lambda s=posym: market.quote(s))
 
             overlay = None
@@ -771,7 +771,7 @@ def main():
                             try:
                                 futs[('poverlay', key)] = pool.submit(
                                     lambda s=po_sym: unpack_feed(
-                                        market.feed(s, '1d', min(60, limit), 0, 0)))
+                                        market.feed(s, '1d', limit, 0, 0)))
                             except Exception:
                                 pass
                         oc, oq = None, None
