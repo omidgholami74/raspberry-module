@@ -415,10 +415,19 @@ def main():
     if UPDATER_IMPORT_ERROR:
         log(f'updater.py load failed — online update off: {UPDATER_IMPORT_ERROR}')
     update_reporter = UpdateReporter(args.url) if UpdateReporter else _NullReporter()
+    if updater is not None and hasattr(updater, 'flush_pending'):
+        try:
+            updater.flush_pending(update_reporter)   # نتیجه‌ای که گزارشش قطع شده بود
+        except Exception:
+            pass
     # همهٔ دادهٔ بازار مستقیم از ماژول (نوبیتکس/tgju)
     market = MarketFeed() if MarketFeed else _NoMarket()
     last_source = ''
-    _last_update_ts = 0.0   # last handled updateCmd ts — هر فرمان فقط بار اجرا شود
+    # آخرین ts فرمان آپدیت — در فایل ذخیره می‌شود تا بعد از ری‌استارت هم
+    # همان فرمان دوباره اجرا نشود (قبلاً بعد از هر install تا ۱۲۰ ثانیه
+    # حلقهٔ نصب/ری‌استارت تکرار می‌شد)
+    _last_update_ts = (updater.last_cmd_ts()
+                       if updater is not None and hasattr(updater, 'last_cmd_ts') else 0.0)
 
     # ---------- راه‌اندازی صفحه ----------
     try:
@@ -548,6 +557,45 @@ def main():
             cv = int(cfg.get('version') or 0)
             if cv and cv != version:
                 version = cv
+
+            # ---- فرمان آپدیت (check/install/rollback از وب‌اپ) ----
+            # اول از همه و قبل از فچ بازار اجرا می‌شود تا «Check for updates»
+            # پشت کندی فید/رندر معطل نماند. سرور خودش فرمان را تا وقتی گزارش
+            # نشده نگه می‌دارد و بعد از ۱۵ دقیقه منقضی می‌کند؛ سن فرمان با
+            # ساعت سرور سنجیده می‌شود نه ساعت ماژول (ماژول RTC ندارد).
+            ucmd = data.get('updateCmd') or {}
+            uts = float(ucmd.get('ts') or 0)
+            srv_ts = data.get('serverTime')
+            now_s = float(srv_ts) if srv_ts else None
+            if ucmd.get('cmd') and uts > _last_update_ts and (
+                    now_s is None or (now_s - uts) < 900):
+                _last_update_ts = uts
+                act = str(ucmd.get('cmd'))
+                log(f'update command: {act}')
+                if updater is None or not hasattr(updater, 'run_cmd'):
+                    log('update ignored — updater.py نصب/سالم نیست')
+                else:
+                    res = {}
+                    try:
+                        _ran, res = updater.run_cmd(ucmd, update_reporter, now=now_s)
+                        res = res or {}
+                        log(f'update {act}: {res.get("status")} — {res.get("message", "")[:120]}')
+                    except Exception as e:
+                        log(f'update error: {e}')
+                        record_error('updater', f'{act}: {type(e).__name__}: {e}')
+                        try:
+                            update_reporter.report(status='error', message=f'{type(e).__name__}: {e}'[:300],
+                                                   rev=updater.git_rev(), cmd_ts=uts)
+                        except Exception:
+                            pass
+                    if (res or {}).get('status') == 'error':
+                        record_error('updater', f'{act}: {(res or {}).get("message", "")[:160]}')
+                    # فقط وقتی فایل‌ها واقعاً عوض شدند خارج شو تا systemd با کد
+                    # تازه بالا بیاید؛ «به‌روز بود» یا خطا نباید ری‌استارت حلقه بسازد.
+                    if act in ('install', 'rollback') and (res or {}).get('status') in (
+                            'installed', 'rolled_back', 'repaired'):
+                        log(f'update {act} done — exiting for service restart')
+                        break
 
             # ---- کلید BrsApi از کانفیگ سرور (خواندن API کاملاً روی ماژول) ----
             bkey = (data.get('apiKeys') or {}).get('brs') or ''
@@ -889,40 +937,6 @@ def main():
                         wifi_reporter.report(status='error', error=str(e)[:200])
                     except Exception:
                         pass
-
-            # فرمان آپدیت (check/install از وب‌اپ) — هر ts فقط یک بار اجرا می‌شود
-            ucmd = data.get('updateCmd') or {}
-            uts = float(ucmd.get('ts') or 0)
-            # سن فرمان با ساعت سرور سنجیده می‌شود (ماژول RTC ندارد و ساعتش
-            # ممکن است عقب/جلو باشد؛ وگرنه فرمان تازه دور ریخته می‌شد)
-            now_s = float(data.get('serverTime') or time.time())
-            if ucmd.get('cmd') and uts > _last_update_ts and (now_s - uts) < 120:
-                _last_update_ts = uts
-                act = str(ucmd.get('cmd'))
-                log(f'update command: {act}')
-                if not updater:
-                    log('update ignored — updater.py نصب/سالم نیست')
-                    continue
-                res = {}
-                try:
-                    _ran, res = updater.run_cmd(ucmd, update_reporter, now=now_s)
-                    res = res or {}
-                    log(f'update {act}: {res.get("status")} — {res.get("message", "")[:120]}')
-                except Exception as e:
-                    log(f'update error: {e}')
-                    record_error('updater', f'{act}: {type(e).__name__}: {e}')
-                    try:
-                        update_reporter.report(status='error', message=f'{type(e).__name__}: {e}'[:300],
-                                               rev=updater.git_rev(), cmd_ts=uts)
-                    except Exception:
-                        pass
-                if (res or {}).get('status') == 'error':
-                    record_error('updater', f'{act}: {(res or {}).get("message", "")[:160]}')
-                if act in ('install', 'rollback'):
-                    # install.sh سرویس را ری‌استارت می‌کند؛ اگر به اینجا رسیدیم
-                    # یعنی ری‌استارت انجام نشده — خودمان خارج می‌شویم تا systemd بکشد بالا
-                    log(f'update {act} done — exiting for service restart')
-                    break
 
             # فاصلهٔ خیلی کوتاه بین دو poll — به‌روزرسانی سریع و مصرف CPU کم
             if running:

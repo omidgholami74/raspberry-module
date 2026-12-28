@@ -109,7 +109,14 @@ restore_backup() {
   done
   rm -rf "$BACKUP_DIR"
 }
+SRC_REAL="$(cd "$SRC_DIR" && pwd -P)"
+DST_REAL="$(cd "$INSTALL_DIR" && pwd -P)"
 for f in $MODULE_FILES; do
+  # آپدیت آنلاین: updater فایل‌ها را از قبل در همین پوشه گذاشته؛ cp فایل روی
+  # خودش خطا می‌دهد («are the same file») و کل --update را بی‌دلیل fail می‌کرد.
+  if [ "$SRC_REAL" = "$DST_REAL" ]; then
+    continue
+  fi
   if ! cp "$SRC_DIR/$f" "$INSTALL_DIR/$f"; then
     echo "ERROR: کپی $f نشد — بازگردانی نسخهٔ قبلی" >&2
     restore_backup
@@ -275,7 +282,14 @@ systemctl daemon-reload
 systemctl enable cryptochart-wifi.service 2>/dev/null || true
 systemctl start cryptochart-wifi.service 2>/dev/null || true
 systemctl enable cryptochart.service
-systemctl restart cryptochart.service
+if [ "${CRYPTOCHART_NO_RESTART:-0}" = "1" ]; then
+  # آپدیت آنلاین: updater خودش نتیجه را گزارش می‌دهد و main.py خارج می‌شود؛
+  # systemd (Restart=always) با کد تازه بالا می‌آورد. restart از اینجا باعث
+  # کشته‌شدن پروسه وسط install و گم‌شدن نتیجه می‌شد.
+  echo "==> files updated; restart will be done by the module (CRYPTOCHART_NO_RESTART=1)"
+else
+  systemctl restart cryptochart.service
+fi
 
 echo "==> done!  status:  systemctl status cryptochart"
 echo "    logs:        journalctl -u cryptochart -f"

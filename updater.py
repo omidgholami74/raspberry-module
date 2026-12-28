@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -85,6 +86,75 @@ def _write(path, text):
         return False
 
 
+def _git(args, timeout=60, cwd=None):
+    """اجرای git بدون پرسش تعاملی (رمز/یوزرنیم) تا هیچ‌وقت روی ترمینال گیر نکند."""
+    env = dict(os.environ)
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env.setdefault('GIT_ASKPASS', 'true')
+    return _run(['git'] + list(args), timeout=timeout, cwd=cwd, env=env)
+
+
+# ------------------------- حالت فرمان آپدیت -------------------------
+# هر فرمان فقط یک بار اجرا شود، حتی اگر ماژول وسط کار ری‌استارت شد.
+# نتیجه‌ای که گزارشش قطع شد در فایل می‌ماند و بعد از بالا آمدن دوباره فرستاده می‌شود.
+def _state_file(name):
+    return os.path.join(PI_DIR, name)
+
+
+def last_cmd_ts():
+    try:
+        with open(_state_file('.update_last_cmd'), encoding='utf-8') as f:
+            return float(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+
+
+def set_last_cmd_ts(ts):
+    return _write(_state_file('.update_last_cmd'), '%.6f\n' % float(ts or 0))
+
+
+def _save_pending(res, cmd_ts):
+    try:
+        _write(_state_file('.update_pending.json'), json.dumps({
+            'cmdTs': float(cmd_ts or 0),
+            'status': str((res or {}).get('status') or '')[:20],
+            'message': str((res or {}).get('message') or '')[:300],
+            'rev': str((res or {}).get('rev') or '')[:16],
+            'from': str((res or {}).get('from_rev') or '')[:16],
+        }, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _clear_pending():
+    try:
+        os.remove(_state_file('.update_pending.json'))
+    except OSError:
+        pass
+
+
+def flush_pending(reporter):
+    """ارسال دوبارهٔ نتیجه‌ای که گزارشش (مثلاً به‌خاطر ری‌استارت) نرسیده بود."""
+    try:
+        with open(_state_file('.update_pending.json'), encoding='utf-8') as f:
+            j = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(j, dict):
+        return None
+    try:
+        rep = reporter.report(status=str(j.get('status') or ''),
+                              message=str(j.get('message') or ''),
+                              rev=str(j.get('rev') or ''),
+                              from_rev=str(j.get('from') or ''),
+                              cmd_ts=float(j.get('cmdTs') or 0))
+    except Exception:
+        return None
+    if rep is not None:
+        _clear_pending()
+    return rep
+
+
 # ------------------------- محل مخزن git -------------------------
 def repo_root():
     """پوشهٔ مخزن git که ماژول داخل آن است ('' اگر نصب کپی‌شده باشد).
@@ -106,8 +176,8 @@ def git_rev(short=True):
     install.sh می‌نویسد. خالی یعنی نسخه نامعلوم است."""
     root = repo_root()
     if root:
-        code, out = _run(['git', 'rev-parse', '--short', 'HEAD'] if short
-                         else ['git', 'rev-parse', 'HEAD'], timeout=10, cwd=root)
+        code, out = _git(['rev-parse', '--short', 'HEAD'] if short
+                         else ['rev-parse', 'HEAD'], timeout=10, cwd=root)
         if code == 0 and out.strip():
             return out.strip()
     return _read(os.path.join(PI_DIR, 'VERSION'), 64)
@@ -117,7 +187,7 @@ def repo_url():
     """آدرس مخزن برای حالت کپی‌شده: REPO_URL → تنظیمات git → پیش‌فرض پروژه."""
     root = repo_root()
     if root:
-        code, out = _run(['git', 'remote', 'get-url', 'origin'], timeout=10, cwd=root)
+        code, out = _git(['remote', 'get-url', 'origin'], timeout=10, cwd=root)
         if code == 0 and out.strip():
             return out.strip()
     return _read(os.path.join(PI_DIR, 'REPO_URL')) or DEFAULT_REPO
@@ -148,10 +218,13 @@ def branch_name():
     """شاخهٔ ردیابی‌شده در حالت git، وگرنه main."""
     root = repo_root()
     if root:
-        code, out = _run(['git', 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+        code, out = _git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
                          timeout=10, cwd=root)
         if code == 0 and '/' in out.strip():
             return out.strip().split('/', 1)[1]
+        code, out = _git(['rev-parse', '--abbrev-ref', 'HEAD'], timeout=10, cwd=root)
+        if code == 0 and out.strip() and out.strip() != 'HEAD':
+            return out.strip().splitlines()[-1].strip()
     return DEFAULT_BRANCH
 
 
@@ -189,7 +262,7 @@ def remote_sha(fresh=False):
             sha = ''
     if len(sha) < 7:
         sha = ''
-        code, out = _run(['git', 'ls-remote', repo_url(), f'refs/heads/{branch}'], timeout=45)
+        code, out = _git(['ls-remote', repo_url(), f'refs/heads/{branch}'], timeout=45)
         if code == 0:
             for line in out.splitlines():
                 parts = line.split()
@@ -218,22 +291,36 @@ def resolve_ref(ref):
         except Exception:
             pass
     if repo_root():
-        code, out = _run(['git', 'rev-parse', ref], timeout=10, cwd=repo_root())
+        code, out = _git(['rev-parse', ref + '^{commit}'], timeout=10, cwd=repo_root())
         if code == 0 and re.match(r'^[0-9a-fA-F]{40}$', out.strip()):
             return out.strip()
     return ref if re.match(r'^[0-9a-fA-F]{7,40}$', ref) else ''
 
 
-def _remote_rev_git():
-    """هش کوتاه HEAD شاخهٔ ردیابی‌شده (حالت git) — با fetch تازه."""
-    root = repo_root()
-    code, out = _run(['git', 'fetch', 'origin'], timeout=90, cwd=root)
+def _git_remote_sha(cwd=None):
+    """هش commit شاخهٔ ردیابی‌شده (حالت git) — با fetch تازه. خروجی: (sha کامل، خطا)."""
+    root = cwd or repo_root()
+    code, out = _git(['fetch', 'origin', '--tags'], timeout=120, cwd=root)
     if code != 0:
-        return '', 'git fetch failed: ' + out.strip()[:120]
-    code, out = _run(['git', 'rev-parse', '--short', '@{u}'], timeout=10, cwd=root)
-    if code != 0 or not out.strip():
-        return '', 'شاخهٔ ردیابی‌شده (upstream) تنظیم نیست'
-    return out.strip(), ''
+        return '', 'git fetch failed: ' + out.strip()[:140]
+    branch = branch_name()
+    for cand in ('@{u}', 'refs/remotes/origin/' + branch, 'refs/remotes/origin/main',
+                 'refs/remotes/origin/master'):
+        code, out = _git(['rev-parse', '--verify', cand], timeout=10, cwd=root)
+        if code == 0 and out.strip():
+            return out.strip().splitlines()[-1].strip(), ''
+    return '', 'شاخهٔ ردیابی‌شده (upstream) تنظیم نیست — یکی از origin/main یا origin/master هم نبود'
+
+
+def _remote_rev_git():
+    """هش کوتاه HEAD شاخهٔ ردیابی‌شده (حالت git)؛ اگر git نشد، GitHub API."""
+    sha, err = _git_remote_sha()
+    if sha:
+        return sha[:7], ''
+    api = remote_sha(fresh=True)
+    if api:
+        return api[:7], ''
+    return '', err
 
 
 def _ready():
@@ -323,7 +410,7 @@ def check():
     if repo_root():
         remote, err = _remote_rev_git()
     else:
-        sha = remote_sha()
+        sha = remote_sha(fresh=True)
         remote, err = (sha[:7], '') if sha else ('', 'دریافت نسخهٔ مخزن راه‌دور ناموفق بود')
     if not remote:
         return dict(status='error', message=err or 'نسخهٔ راه‌دور مشخص نشد', rev=local)
@@ -346,10 +433,15 @@ def _is_root():
         return True
 
 
-def _refresh_service(env=None, timeout=180):
+def _refresh_service(env=None, timeout=45):
     """install.sh --update را اجرا می‌کند تا یونیت/نسخه تازه شود (apt نمی‌زند).
     این مرحله «بهترین تلاش» است: اگر دسترسی root نبود، کد تازه همین حالا در
     پوشهٔ ماژول است و پروسه با خروج خودش توسط systemd بالا می‌آید.
+
+    CRYPTOCHART_NO_RESTART=1: install.sh خودش systemctl restart نکند.
+    (قبلاً همان restart سرویس، پروسهٔ ماژول را وسط install می‌کشت تا نتیجه
+    هرگز به سرور گزارش نشود؛ حالا خود main.py بعد از گزارش خارج می‌شود و
+    systemd با تازه‌ترین فایل‌ها بالا می‌آورد.)
     خروجی: (موفق، خروجی/پیام)."""
     script = os.path.join(PI_DIR, 'install.sh')
     if not os.path.isfile(script):
@@ -357,8 +449,29 @@ def _refresh_service(env=None, timeout=180):
     cmd = ['bash', 'install.sh', '--update']
     if not _is_root() and SUDO_CMD and os.path.isfile(SUDO_CMD):
         cmd = [SUDO_CMD, '-n', '/usr/bin/bash', script, '--update']
-    code, out = _run(cmd, timeout=timeout, cwd=PI_DIR, env=env)
-    return code == 0, out
+    run_env = dict(os.environ if env is None else env)
+    run_env['CRYPTOCHART_NO_RESTART'] = '1'
+    try:
+        p = subprocess.Popen(cmd, cwd=PI_DIR, env=run_env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        return False, str(e)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        try:
+            out, _ = p.communicate(timeout=5)
+        except Exception:
+            out = b''
+        return False, 'install.sh timeout'
+    return p.returncode == 0, (out or b'').decode('utf-8', 'replace')
 
 
 def _repo_token():
@@ -419,9 +532,9 @@ def repair_missing():
         return dict(status='uptodate', message='همهٔ فایل‌های ماژول موجودند', rev=git_rev())
     root = repo_root()
     if root:
-        _run(['git', 'fetch', 'origin'], timeout=90, cwd=root)
+        _git(['fetch', 'origin'], timeout=120, cwd=root)
         rels = [os.path.relpath(os.path.join(PI_DIR, f), root) for f in miss]
-        code, out = _run(['git', 'checkout', '--'] + rels, timeout=30, cwd=root)
+        code, out = _git(['checkout', '--'] + rels, timeout=30, cwd=root)
         if code == 0 and not missing_files():
             return dict(status='repaired', rev=git_rev(),
                         message='فایل‌های ناقص از مخزن git برگشتند: ' + ', '.join(miss))
@@ -545,47 +658,70 @@ def _download_tree(sha):
     return None, msg
 
 
-def install():
-    """آپدیت + نصب + ری‌استارت سرویس. خروجی فقط برای لاگ systemd است؛
-    خود ری‌استارت توسط systemd انجام می‌شود (exec tail → systemctl)."""
+def install(ref=''):
+    """نصب آخرین نسخهٔ شاخه (یا ref مشخص: هش کامیت/تگ/شاخه).
+    هر دو حالت git و نصب کپی‌شده پشتیبانی می‌شوند؛ فایل‌های ناقص/خراب هرگز
+    نصب نمی‌شوند. ری‌استارت را systemd با خروج main.py انجام می‌دهد."""
     ok, err = _ready()
     if not ok:
         return dict(status='error', message=err, rev=git_rev())
+    ref = str(ref or '').strip()
 
     # ---------- حالت git ----------
     if repo_root():
+        root = repo_root()
         local0 = git_rev()
-        code, out = _run(['git', 'pull', '--ff-only', 'origin'], timeout=120,
-                         cwd=repo_root())
+        target = ''
+        if ref:
+            target = resolve_ref(ref)
+            if target:
+                code, _out = _git(['cat-file', '-e', target + '^{commit}'], timeout=10, cwd=root)
+                if code != 0:
+                    target = ''
+            if not target:
+                _git(['fetch', 'origin', ref], timeout=90, cwd=root)
+                code, out = _git(['rev-parse', ref + '^{commit}'], timeout=10, cwd=root)
+                if code == 0 and out.strip():
+                    target = out.strip().splitlines()[-1].strip()
+            if not target:
+                return dict(status='error', rev=local0,
+                            message='نسخه پیدا نشد: ' + ref[:40])
+        else:
+            target, terr = _git_remote_sha(root)
+            if not target:
+                return dict(status='error', rev=local0,
+                            message='شاخهٔ راه‌دور مشخص نشد: ' + terr[:140])
+        # reset --hard به‌جای pull --ff-only: بعد از یک برگشت نسخه هم آپدیت بعدی
+        # باز کار می‌کند (pull --ff-only بعد از برگشت با خطای diverge می‌شکست).
+        code, out = _git(['reset', '--hard', target], timeout=60, cwd=root)
         if code != 0:
-            return dict(status='error', message='git pull failed: ' + out.strip()[:120],
-                        rev=local0)
+            return dict(status='error', rev=local0,
+                        message='git reset failed: ' + out.strip()[:120])
         local1 = git_rev()
         if local1 == local0:
-            miss = missing_files()
-            if miss:
-                root = repo_root()
-                rels = [os.path.relpath(os.path.join(PI_DIR, f), root) for f in miss]
-                _run(['git', 'checkout', '--'] + rels, timeout=30, cwd=root)
-                if not missing_files():
-                    return dict(status='installed', rev=local1,
-                                message=f'فایل‌های ناقص اصلاح شدند ({local1}) — ماژول ری‌استارت می‌شود')
-            return dict(status='uptodate', message=f'همین حالا به‌روز بود ({local1})',
-                        rev=local1)
-        _refresh_service()          # بهترین تلاش (یونیت/نسخه)
-        return dict(status='installed',
-                    message=f'نصب شد ({local1}) — ماژول ری‌استارت می‌شود', rev=local1)
+            return dict(status='uptodate', message=f'همین حالا به‌روز بود ({local1})', rev=local1)
+        env = dict(os.environ)
+        env['CRYPTOCHART_REV'] = local1
+        _refresh_service(env=env)          # بهترین تلاش (یونیت/نسخه)
+        return dict(status='installed', rev=local1, from_rev=local0,
+                    message=f'نصب شد ({local1}) — ماژول ری‌استارت می‌شود')
 
     # ---------- حالت نصب کپی‌شده (بدون git) ----------
     local0 = git_rev()
-    sha = remote_sha()
-    if not sha:
-        return dict(status='error', rev=local0,
-                    message='دریافت نسخهٔ مخزن راه‌دور ناموفق بود '
-                            f'({repo_url()}) — اینترنت/آدرس مخزن را بررسی کنید')
+    if ref:
+        sha = resolve_ref(ref)
+        if not sha:
+            return dict(status='error', rev=local0,
+                        message='نسخه پیدا نشد (اینترنت/آدرس مخزن را بررسی کنید): ' + ref[:40])
+    else:
+        sha = remote_sha(fresh=True)
+        if not sha:
+            return dict(status='error', rev=local0,
+                        message='دریافت نسخهٔ مخزن راه‌دور ناموفق بود '
+                                f'({repo_url()}) — اینترنت/آدرس مخزن را بررسی کنید')
     short = sha[:7]
     miss = missing_files()
-    if local0 == short and not miss:
+    if local0 == short and not miss and not ref:
         return dict(status='uptodate', message=f'همین حالا به‌روز بود ({short})', rev=short)
     # اگر نسخه یکی است ولی فایل جدیدی کم است (مثل tether.py) باز هم آرشیو را
     # بگیر و کپی کن — نه اینکه «به‌روز» برگردانیم و فایل هیچ‌وقت نصب نشود.
@@ -600,61 +736,27 @@ def install():
         env = dict(os.environ)
         env['CRYPTOCHART_REV'] = short
         _refresh_service(env=env)
-        return dict(status='installed',
+        return dict(status='installed', from_rev=local0,
                     message=f'نصب شد ({short}) — ماژول ری‌استارت می‌شود', rev=short)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def rollback(ref):
-    """برگشت ماژول به یک کامیت خاص (هش کوتاه یا کامل).
-    نسخهٔ فعلی در پیام گزارش می‌ماند؛ فایل‌های ناقص هم هرگز نصب نمی‌شوند."""
-    ok, err = _ready()
-    if not ok:
-        return dict(status='error', message=err, rev=git_rev())
+    """نصب/برگشت به هر نسخه — هش کوتاه/کامل، نام شاخه یا تگ.
+    فایل‌های دانلودی قبل از نصب کامپایل می‌شوند؛ نسخهٔ خراب هرگز نصب نمی‌شود."""
     ref = str(ref or '').strip()
     if not ref:
-        return dict(status='error', message='کامیت مقصد مشخص نیست', rev=git_rev())
-    local0 = git_rev()
-    full = resolve_ref(ref)
-    if not full:
-        return dict(status='error', message='کامیت نامعتبر است: ' + ref[:40], rev=local0)
-
-    # ---------- حالت git ----------
-    if repo_root():
-        root = repo_root()
-        code, out = _run(['git', 'fetch', 'origin'], timeout=90, cwd=root)
-        if code != 0:
-            return dict(status='error', rev=local0,
-                        message='git fetch failed: ' + out.strip()[:120])
-        code, out = _run(['git', 'reset', '--hard', full], timeout=60, cwd=root)
-        if code != 0:
-            return dict(status='error', rev=local0,
-                        message='git reset failed: ' + out.strip()[:120])
-        local1 = git_rev()
-        env = dict(os.environ)
-        env['CRYPTOCHART_REV'] = local1
-        _refresh_service(env=env)
-        return dict(status='rolled_back', rev=local1, from_rev=local0,
-                    message=f'برگشت به {local1} (از {local0}) — ماژول ری‌استارت می‌شود')
-
-    # ---------- حالت نصب کپی‌شده (بدون git) ----------
-    tmp, src = _download_tree(full)
-    if not tmp:
-        return dict(status='error', rev=local0, message='دانلود آرشیو ناموفق: ' + src)
-    try:
-        ok, err = _copy_module_files(src)
-        if not ok:
-            return dict(status='error', rev=local0, message=err[:300])
-        short = full[:7]
-        _write(os.path.join(PI_DIR, 'VERSION'), short)
-        env = dict(os.environ)
-        env['CRYPTOCHART_REV'] = short
-        _refresh_service(env=env)
-        return dict(status='rolled_back', rev=short, from_rev=local0,
-                    message=f'برگشت به {short} (از {local0}) — ماژول ری‌استارت می‌شود')
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        return dict(status='error', message='نسخهٔ مقصد مشخص نیست', rev=git_rev())
+    res = dict(install(ref) or {})
+    if res.get('status') == 'installed':
+        res['status'] = 'rolled_back'
+        res['message'] = (f'نصب/برگشت به {res.get("rev", ref[:7])} '
+                          f'(از {res.get("from_rev", "") or "?"}) — ماژول ری‌استارت می‌شود')
+    elif res.get('status') == 'uptodate':
+        res['status'] = 'rolled_back'
+        res['message'] = f'نسخهٔ نصب‌شده همین بود ({res.get("rev", "")}) — تغییری لازم نبود'
+    return res
 
 
 class UpdateReporter:
@@ -663,7 +765,7 @@ class UpdateReporter:
     def __init__(self, base_url):
         self.base = base_url.rstrip('/')
 
-    def report(self, status='', message='', rev='', from_rev='', cmd_ts=0):
+    def report(self, status='', message='', rev='', from_rev='', cmd_ts=0, tries=3):
         body = json.dumps({
             'action': 'report',
             'status': status[:20],
@@ -672,46 +774,55 @@ class UpdateReporter:
             'from': from_rev[:16],
             'cmdTs': float(cmd_ts or 0),
         }).encode('utf-8')
-        req = urllib.request.Request(
-            f'{self.base}/index.php?api=update', data=body, method='POST',
-            headers={'User-Agent': 'CryptoChart-Pi/1.0'})
-        try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return json.loads(r.read().decode('utf-8'))
-        except Exception:
-            return None
+        for i in range(max(1, int(tries))):
+            req = urllib.request.Request(
+                f'{self.base}/index.php?api=update', data=body, method='POST',
+                headers={'User-Agent': 'CryptoChart-Pi/1.0',
+                         'Content-Type': 'application/json'})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return json.loads(r.read().decode('utf-8'))
+            except Exception:
+                if i + 1 < tries:
+                    time.sleep(1.0 + i)
+        return None
 
 
-def run_cmd(cmd, reporter, age_s=120, now=None):
+def run_cmd(cmd, reporter, age_s=900, now=None):
     """اجرای فرمان آپدیت دریافتی از poll سرور:
-    poll → {'updateCmd': {'cmd': 'check'|'install', 'ts': ...}}
-    هر فرمان فقط یک بار اجرا می‌شود (فقط اگر ts جدید باشد) و نتیجه
-    بلافاصله با UpdateReporter به سرور گزارش می‌شود (همراه با cmdTs تا
-    وب‌اپ نتیجه را به همان فرمان نسبت دهد).
+    poll → {'updateCmd': {'cmd': 'check'|'install'|'rollback', 'ts': ..., 'ref': ...}}
+    هر فرمان فقط یک بار اجرا می‌شود (ts قبل از اجرا در فایل ذخیره می‌شود تا
+    ری‌استارت وسط کار باعث اجرای دوباره نشود) و نتیجه بلافاصله با
+    UpdateReporter به سرور گزارش می‌شود (همراه با cmdTs تا وب‌اپ نتیجه را به
+    همان فرمان نسبت دهد). اگر گزارش نرسد، نتیجه در فایل می‌ماند و
+    flush_pending بعد از بالا آمدن دوباره می‌فرستد.
     now = ساعت سرور (serverTime پاسخ poll)؛ ساعت ماژول بدون RTC ممکن است
-    غلط باشد و نباید مبنای سنجش سن فرمان باشد.
+    غلط باشد و نباید مبنای سنجش سن فرمان باشد. None یعنی سن را سرور بررسی کند.
     خروجی: (cmd_that_ran_or_None, result_dict)
     """
     action = str((cmd or {}).get('cmd') or '').strip()
     ts = float((cmd or {}).get('ts') or 0)
     if not action or action not in ('check', 'install', 'rollback') or not ts:
         return None, None
-    ref_now = time.time() if now is None else float(now)
-    if ts < (ref_now - age_s):
+    if now is not None and ts < (float(now) - age_s):
         return None, None   # فرمان قدیمی — نادیده بگیر
+    set_last_cmd_ts(ts)
     try:
         if action == 'check':
             res = check()
         elif action == 'rollback':
             res = rollback(cmd.get('ref'))
         else:
-            res = install()
+            res = install(cmd.get('ref') or '')
     except Exception as e:
         res = dict(status='error', message=f'{type(e).__name__}: {e}'[:300], rev=git_rev())
+    _save_pending(res, ts)
     try:
-        reporter.report(status=res.get('status', ''), message=res.get('message', ''),
-                        rev=res.get('rev', ''), from_rev=res.get('from_rev', ''),
-                        cmd_ts=ts)
+        rep = reporter.report(status=res.get('status', ''), message=res.get('message', ''),
+                              rev=res.get('rev', ''), from_rev=res.get('from_rev', ''),
+                              cmd_ts=ts)
+        if rep is not None:
+            _clear_pending()
     except Exception:
         pass
     return action, res
