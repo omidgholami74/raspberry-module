@@ -609,6 +609,7 @@ def main():
                 submit('tether_bg', lambda: tether_mod.sample_tether())
 
             pane_tasks = {}
+            pane_limits = {}
             pane_overlay_cfg = {}
             if panes and layout != 'single':
                 key_cfg = {}
@@ -623,18 +624,25 @@ def main():
                     pf_from = int(pf.get('rangeFrom') or 0)
                     pf_to = int(pf.get('rangeTo') or 0)
                     pane_tasks[key] = psym
-                    submit(('pfeed', key), lambda s=psym, iv=piv, f=pf_from, t=pf_to:
-                           unpack_feed(market.feed(s, iv, limit, f, t)))
+                    pcfg = key_cfg.get(key) or {}
+                    # تعداد کندل هر پنل مستقل است (limit همان پنل؛ پیش‌فرض سراسری)
+                    try:
+                        plim = int(pcfg.get('limit') or limit)
+                    except (TypeError, ValueError):
+                        plim = limit
+                    plim = max(20, min(2000, plim))
+                    pane_limits[key] = plim
+                    submit(('pfeed', key), lambda s=psym, iv=piv, f=pf_from, t=pf_to, l=plim:
+                           unpack_feed(market.feed(s, iv, l, f, t)))
                     submit(('pquote', key), lambda s=psym: market.quote(s))
                     # نمودار دوم مستقل همین پنل (هر پنل کلید overlay خودش را دارد)
-                    pcfg = key_cfg.get(key) or {}
                     pov = pcfg.get('overlay') or {}
                     posym = str(pov.get('symbol') or '').strip() if isinstance(pov, dict) else ''
                     if (isinstance(pov, dict) and pov.get('enabled') and posym
                             and posym.upper() != psym.upper()):
                         pane_overlay_cfg[key] = posym
-                        submit(('poverlay', key), lambda s=posym, iv=piv:
-                               unpack_feed(market.feed(s, iv, limit, 0, 0)))
+                        submit(('poverlay', key), lambda s=posym, iv=piv, l=plim:
+                               unpack_feed(market.feed(s, iv, l, 0, 0)))
                         submit(('poquote', key), lambda s=posym: market.quote(s))
 
             overlay = None
@@ -766,12 +774,13 @@ def main():
                     po_sym = pane_overlay_cfg.get(key)
                     if po_sym:
                         po_iv = key.split(':', 1)[1]
+                        plim = pane_limits.get(key, limit)
                         if (po_iv not in ('1d', '3d', '1w')
                                 and _candles_daily(pf.get('candles') or [])):
                             try:
                                 futs[('poverlay', key)] = pool.submit(
-                                    lambda s=po_sym: unpack_feed(
-                                        market.feed(s, '1d', limit, 0, 0)))
+                                    lambda s=po_sym, l=plim: unpack_feed(
+                                        market.feed(s, '1d', l, 0, 0)))
                             except Exception:
                                 pass
                         oc, oq = None, None
