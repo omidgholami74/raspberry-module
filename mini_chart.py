@@ -22,7 +22,8 @@ class MiniChart:
     def draw(self, rect, candles, symbol, interval, chart_type, price, change_pct, stale,
              alert=False, mark_from=0.0, mark_to=0.0, mark_color='', marks_list=None,
              trend_lines=None, pane_ind=None, ind_params=None, fonts=None,
-             price_scale=1.0, x_cal='jalali', overlay=None, hl_scale=1.3):
+             price_scale=1.0, x_cal='jalali', overlay=None, hl_scale=1.3,
+             line_scale=1.0):
         d = self.r.d
         t = self.r.theme
         x0, y0, x1, y1 = rect
@@ -31,7 +32,7 @@ class MiniChart:
         from chart import (alert_phase, axis_gap, hex_to_rgb, iran_clock, scale,
                            overlay_trim_main, overlay_points, overlay_valid_points,
                            overlay_last_price, overlay_ohlc, overlay_colors,
-                           draw_hl_marks)
+                           draw_hl_marks, draw_trend_prices)
         fonts = fonts or {}
         pane_ind = pane_ind or {}
 
@@ -284,10 +285,12 @@ class MiniChart:
         # نگاشت می‌شد، پس خطی که در وب کشیده می‌شد روی LCD جای دیگری می‌افتاد.
         # لنگر عمودی قیمت (py) — مثل chart.py: اگر قیمت‌ها معتبر و هم‌طول
         # pts بودند از Y(price) استفاده می‌شود، وگرنه درصد قدیمی
+        trend_tags = []
         for ln in (trend_lines or []):
             if not isinstance(ln, dict):
                 continue
             lcol = hex_to_rgb(ln.get('color'), None) or fg or t['line']
+            is_h = bool(ln.get('horiz'))          # خط افقی سقف/کف (یک قیمت)
             py = ln.get('py') or []
             use_py = isinstance(py, (list, tuple)) and len(py) == len(ln.get('pts') or [])
             pts = []
@@ -311,16 +314,36 @@ class MiniChart:
                 pts.append((xx, yy))
             if len(pts) >= 2:
                 self.r._polyline(pts, lcol, 1)
+                # قیمت نقاط انتهایی خط (خط افقی: یک تگ در سمت راست)
+                if is_h or len(pts) == 2:
+                    for ti in ([len(pts) - 1] if is_h else [0, len(pts) - 1]):
+                        pr = 0.0
+                        if use_py:
+                            try:
+                                pr = float(py[ti])
+                            except (TypeError, ValueError):
+                                pr = 0.0
+                        if not (pr > 0):
+                            pr = lo + (gy1 - pts[ti][1]) / max(1, gy1 - gy0) * (hi - lo)
+                        trend_tags.append((pts[ti][0], pts[ti][1], pr, lcol))
         if alert:
             self.r._text((x0 + pad, (gy0 + 9) if ov_txt else (row_y)), 'ALERT', 9,
                          ph['edge'], True, 'lm')
+
+        # قیمت خطوط رسم‌شده روی پنل (مثل بوم ادیتور وب؛ فونت با lineFont)
+        tag_boxes = []
+        if trend_tags:
+            lsz = max(7, int(round(10 * max(0.6, min(3.0, float(line_scale or 1.0))))))
+            tag_boxes = draw_trend_prices(self.r, trend_tags, lsz,
+                                          gx0 + 1, gx1 - 1, gy0 + 1, gy1 - 1)
 
         # سقف/کف هر سری روی خود پنل (حتی در حالت چندتایی و نمودار دوم روی‌هم)
         hl_sz = max(7, int(round(pax_size * max(0.6, min(3.0, float(hl_scale or 1.3))))))
         draw_hl_marks(self.r, t, candles, overlay,
                       lambda i: gx0 + i * slot + slot / 2, Y,
                       gx0 + 1, gx1 - 1, gy0 + 1, gy1 - 1, hl_sz,
-                      candle_like=chart_type in ('candles', 'heikin'))
+                      candle_like=chart_type in ('candles', 'heikin'),
+                      reserved=tag_boxes)
 
         # محور X — نوار تاریخ/زمان پایین پنل (شمسی یا میلادی از کانفیگ)
         if date_h:

@@ -176,11 +176,27 @@ def main():
         {'pts': [[10, 48], [85, 48]], 'color': '#ffd600',
          'py': [_inv(48), _inv(48)]},                                     # لنگر قیمت
         {'pts': [[10, 70], [85, 70]], 'color': '#ff4dd8', 'py': [1.0]},   # py نادرست → درصد
+        {'pts': [[0, 62], [100, 62]], 'color': '#26c281', 'horiz': True,    # خط افقی سقف/کف
+         'py': [_inv(62), _inv(62)]},
     ]})
     r.render(candles, cfg_tlp, {'price': c_last, 'changePct': 2.47},
              server_ok=True, ts=1759000000)
     sc.last.save('preview/trend_lines_price.png')
     print('saved preview/trend_lines_price.png')
+
+    # ---------- قیمت روی خطوط (lineFont) + خط افقی سقف/کف ----------
+    for lfn, nm in ((100, 'line_tags_base'), (220, 'line_tags_big')):
+        sc = FakeScreen(480, 320)
+        r = ChartRenderer(sc)
+        cfg_lt = dict(base_cfg_480, lineFont=lfn, trendLines={'BTCUSDT': [
+            {'pts': [[0, 55], [100, 55]], 'color': '#26c281', 'horiz': True,
+             'py': [_inv(55), _inv(55)]},
+            {'pts': [[15, 70], [80, 35]], 'color': '#00e5ff'},
+        ]})
+        r.render(candles, cfg_lt, {'price': c_last, 'changePct': 2.47},
+                 server_ok=True, ts=1759000000)
+        sc.last.save(f'preview/{nm}.png')
+        print(f'saved preview/{nm}.png')
 
     # ---------- اندازهٔ فونت‌های تاریخ/نام/تایم‌فریم + تیتر روی چارت ----------
     sc = FakeScreen(480, 320)

@@ -133,6 +133,14 @@ def _clear_pending():
         pass
 
 
+def has_pending():
+    """نتیجهٔ گزارش‌نشده‌ای روی دیسک مانده؟ (main دوره‌ای دوباره می‌فرستد)"""
+    try:
+        return os.path.exists(_state_file('.update_pending.json'))
+    except OSError:
+        return False
+
+
 def flush_pending(reporter):
     """ارسال دوبارهٔ نتیجه‌ای که گزارشش (مثلاً به‌خاطر ری‌استارت) نرسیده بود."""
     try:
@@ -297,10 +305,10 @@ def resolve_ref(ref):
     return ref if re.match(r'^[0-9a-fA-F]{7,40}$', ref) else ''
 
 
-def _git_remote_sha(cwd=None):
+def _git_remote_sha(cwd=None, timeout=120):
     """هش commit شاخهٔ ردیابی‌شده (حالت git) — با fetch تازه. خروجی: (sha کامل، خطا)."""
     root = cwd or repo_root()
-    code, out = _git(['fetch', 'origin', '--tags'], timeout=120, cwd=root)
+    code, out = _git(['fetch', 'origin', '--tags'], timeout=timeout, cwd=root)
     if code != 0:
         return '', 'git fetch failed: ' + out.strip()[:140]
     branch = branch_name()
@@ -313,13 +321,15 @@ def _git_remote_sha(cwd=None):
 
 
 def _remote_rev_git():
-    """هش کوتاه HEAD شاخهٔ ردیابی‌شده (حالت git)؛ اگر git نشد، GitHub API."""
-    sha, err = _git_remote_sha()
-    if sha:
-        return sha[:7], ''
+    """هش کوتاه HEAD شاخهٔ ردیابی‌شده (حالت git).
+    اول GitHub API (سریع، تایم‌اوت ۱۵ ثانیه) و فقط اگر آن نشد git fetch؛
+    «Check for updates» نباید پشت fetch کند/گیرکرده معطل بماند."""
     api = remote_sha(fresh=True)
     if api:
         return api[:7], ''
+    sha, err = _git_remote_sha(timeout=45)
+    if sha:
+        return sha[:7], ''
     return '', err
 
 
@@ -788,7 +798,7 @@ class UpdateReporter:
         return None
 
 
-def run_cmd(cmd, reporter, age_s=900, now=None):
+def run_cmd(cmd, reporter, age_s=300, now=None):
     """اجرای فرمان آپدیت دریافتی از poll سرور:
     poll → {'updateCmd': {'cmd': 'check'|'install'|'rollback', 'ts': ..., 'ref': ...}}
     هر فرمان فقط یک بار اجرا می‌شود (ts قبل از اجرا در فایل ذخیره می‌شود تا

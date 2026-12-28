@@ -71,6 +71,7 @@ PANE_BUDGET = 12        # سقف زمان فچ پنل‌های چندچارت د
 HEARTBEAT_EVERY = 8     # ثانیه — ضربان مستقل از poll/چارت؛ وب‌اپ همیشه «آنلاین» ببیند
 HEARTBEAT_MAX_INFLIGHT = 2   # ضربه‌های گیرکرده (DNS/وای‌فای) انبار نشوند
 HEARTBEAT_WIFI_EVERY = 30
+UPDATE_CMD_AGE_S = 300       # سقف عمر فرمان آپدیت (ثانیه) — مثل backend/index.php
 OFFLINE_GRACE_FAILS = 2      # یک خطای گذرا نباید فوراً نشانگر قرمز بدهد
 IRAN_TZ_OFFSET = 3 * 3600 + 1800   # Asia/Tehran = UTC+03:30 (بدونdst)
 
@@ -428,6 +429,8 @@ def main():
     # حلقهٔ نصب/ری‌استارت تکرار می‌شد)
     _last_update_ts = (updater.last_cmd_ts()
                        if updater is not None and hasattr(updater, 'last_cmd_ts') else 0.0)
+    _upd_lock = threading.Lock()    # فقط یک فرمان آپدیت در هر لحظه
+    _last_upd_flush = 0.0           # آخرین تلاش برای فرستادن نتیجهٔ گزارش‌نشده
 
     # ---------- راه‌اندازی صفحه ----------
     try:
@@ -560,42 +563,83 @@ def main():
 
             # ---- فرمان آپدیت (check/install/rollback از وب‌اپ) ----
             # اول از همه و قبل از فچ بازار اجرا می‌شود تا «Check for updates»
-            # پشت کندی فید/رندر معطل نماند. سرور خودش فرمان را تا وقتی گزارش
-            # نشده نگه می‌دارد و بعد از ۱۵ دقیقه منقضی می‌کند؛ سن فرمان با
-            # ساعت سرور سنجیده می‌شود نه ساعت ماژول (ماژول RTC ندارد).
+            # پشت کندی فید/رندر معطل نماند. «check» در نخ پس‌زمینه اجرا
+            # می‌شود تا شبکهٔ کند گیت‌هاب صفحه و poll را قفل نکند؛
+            # install/rollback هم‌زمان‌اند چون بعدش پروسه خارج می‌شود.
+            # سرور فرمان را تا گزارش نتیجه نگه می‌دارد و بعد از
+            # UPDATE_CMD_AGE_S منقضی می‌کند؛ سن فرمان با ساعت سرور سنجیده
+            # می‌شود نه ساعت ماژول (ماژول RTC ندارد).
             ucmd = data.get('updateCmd') or {}
             uts = float(ucmd.get('ts') or 0)
             srv_ts = data.get('serverTime')
             now_s = float(srv_ts) if srv_ts else None
             if ucmd.get('cmd') and uts > _last_update_ts and (
-                    now_s is None or (now_s - uts) < 900):
-                _last_update_ts = uts
+                    now_s is None or (now_s - uts) < UPDATE_CMD_AGE_S):
                 act = str(ucmd.get('cmd'))
-                log(f'update command: {act}')
                 if updater is None or not hasattr(updater, 'run_cmd'):
+                    _last_update_ts = uts
+                    log(f'update command: {act}')
                     log('update ignored — updater.py نصب/سالم نیست')
+                elif not _upd_lock.acquire(blocking=False):
+                    pass   # یک فرمان دیگر در حال اجراست — poll بعدی
                 else:
-                    res = {}
-                    try:
-                        _ran, res = updater.run_cmd(ucmd, update_reporter, now=now_s)
-                        res = res or {}
-                        log(f'update {act}: {res.get("status")} — {res.get("message", "")[:120]}')
-                    except Exception as e:
-                        log(f'update error: {e}')
-                        record_error('updater', f'{act}: {type(e).__name__}: {e}')
+                    _last_update_ts = uts
+                    log(f'update command: {act}')
+
+                    def _run_upd(uc=ucmd, ts_=uts, ns=now_s, a=act):
+                        res = {}
                         try:
-                            update_reporter.report(status='error', message=f'{type(e).__name__}: {e}'[:300],
-                                                   rev=updater.git_rev(), cmd_ts=uts)
+                            _ran, res = updater.run_cmd(uc, update_reporter, now=ns)
+                            res = res or {}
+                            log(f'update {a}: {res.get("status")} — {res.get("message", "")[:120]}')
+                        except Exception as e:
+                            log(f'update error: {e}')
+                            record_error('updater', f'{a}: {type(e).__name__}: {e}')
+                            try:
+                                update_reporter.report(status='error', message=f'{type(e).__name__}: {e}'[:300],
+                                                       rev=updater.git_rev(), cmd_ts=ts_)
+                            except Exception:
+                                pass
+                        if res.get('status') == 'error':
+                            record_error('updater', f'{a}: {str(res.get("message", ""))[:160]}')
+                        return res
+
+                    if act == 'check':
+                        def _bg_check():
+                            try:
+                                _run_upd()
+                            finally:
+                                _upd_lock.release()
+                        try:
+                            threading.Thread(target=_bg_check, name='update-check',
+                                             daemon=True).start()
                         except Exception:
-                            pass
-                    if (res or {}).get('status') == 'error':
-                        record_error('updater', f'{act}: {(res or {}).get("message", "")[:160]}')
-                    # فقط وقتی فایل‌ها واقعاً عوض شدند خارج شو تا systemd با کد
-                    # تازه بالا بیاید؛ «به‌روز بود» یا خطا نباید ری‌استارت حلقه بسازد.
-                    if act in ('install', 'rollback') and (res or {}).get('status') in (
-                            'installed', 'rolled_back', 'repaired'):
-                        log(f'update {act} done — exiting for service restart')
-                        break
+                            try:
+                                _bg_check()
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            res = _run_upd()
+                        finally:
+                            _upd_lock.release()
+                        # فقط وقتی فایل‌ها واقعاً عوض شدند خارج شو تا systemd با کد
+                        # تازه بالا بیاید؛ «به‌روز بود» یا خطا نباید ری‌استارت حلقه بسازد.
+                        if act in ('install', 'rollback') and (res or {}).get('status') in (
+                                'installed', 'rolled_back', 'repaired'):
+                            log(f'update {act} done — exiting for service restart')
+                            break
+
+            # نتیجهٔ آپدیتی که گزارشش قطع شده بود (وای‌فای لرزان) دوره‌ای دوباره فرستاده شود
+            if (updater is not None and hasattr(updater, 'has_pending')
+                    and hasattr(updater, 'flush_pending')
+                    and time.time() - _last_upd_flush >= 10):
+                try:
+                    if updater.has_pending():
+                        _last_upd_flush = time.time()
+                        updater.flush_pending(update_reporter)
+                except Exception:
+                    pass
 
             # ---- کلید BrsApi از کانفیگ سرور (خواندن API کاملاً روی ماژول) ----
             bkey = (data.get('apiKeys') or {}).get('brs') or ''

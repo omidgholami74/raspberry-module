@@ -647,6 +647,70 @@ def draw_hl_marks(r, t, candles, overlay, x_at, y_at, x_lo, x_hi, y_lo, y_hi,
             placed.append(box)
 
 
+def draw_trend_prices(r, items, size, x_lo, x_hi, y_lo, y_hi, reserved=None):
+    """برچسب قیمت روی نقاط خط رسم‌شده — مثل برچسب قیمت بوم ادیتور وب.
+
+    items = [(x, y, price, color), ...] با مختصات پیکسلی روی ناحیهٔ رسم.
+    برای هر نقطه با قیمت معتبر یک کادر هم‌رنگ خط با متن تیره کنار همان نقطه
+    کشیده می‌شود. کادرها داخل ناحیهٔ رسم می‌مانند و روی نواحی رزرو/تگ‌های
+    قبلی نمی‌افتند. فهرست کادرهای کشیده‌شده برگردانده می‌شود."""
+    out = []
+    x_lo, x_hi = int(x_lo), int(x_hi)
+    y_lo, y_hi = int(y_lo), int(y_hi)
+    if x_hi - x_lo < 24 or y_hi - y_lo < 12:
+        return out
+    d = r.d
+    maxw = x_hi - x_lo
+    pad_x, pad_y = 4, 3
+    base_sz = max(6, int(size))
+    taken = [b for b in (reserved or []) if b]
+    for x, y, price, color in (items or []):
+        try:
+            price = float(price)
+            x = int(x)
+            y = int(y)
+        except (TypeError, ValueError):
+            continue
+        if not (price > 0):
+            continue
+        txt = fmt_price(price)
+        sz = base_sz
+        tw = int(d.textlength(txt, font=r.fonts.get(sz, True)))
+        while tw + pad_x * 2 > maxw and sz > 6:
+            sz -= 1
+            tw = int(d.textlength(txt, font=r.fonts.get(sz, True)))
+        bw = min(maxw, tw + pad_x * 2)
+        bh = sz + pad_y * 2 + 1
+        xi = max(x_lo, min(x_hi, x))
+        yi = max(y_lo, min(y_hi, y))
+        # مثل بوم وب: اول بالا-راست/بالا-چپ نقطه، بعد پایین، در آخر کنار نقطه
+        cands = [(xi + 7, yi - bh - 4), (xi - 7 - bw, yi - bh - 4),
+                 (xi + 7, yi + 4), (xi - 7 - bw, yi + 4),
+                 (xi + 7, yi - bh // 2), (xi - 7 - bw, yi - bh // 2)]
+        box = None
+        for k, (bx, by) in enumerate(cands):
+            bx = int(max(x_lo, min(x_hi - bw, bx)))
+            by = int(max(y_lo, min(y_hi - bh, by)))
+            b = (bx, by, bx + bw, by + bh)
+            if k >= 4 or not _box_hit(b, taken):
+                box = b
+                break
+        if box is None:
+            bx, by = cands[0]
+            bx = int(max(x_lo, min(x_hi - bw, bx)))
+            by = int(max(y_lo, min(y_hi - bh, by)))
+            box = (bx, by, bx + bw, by + bh)
+        bx, by, bx2, by2 = box
+        try:
+            d.rounded_rectangle(box, radius=2, fill=color)
+        except Exception:
+            d.rectangle(box, fill=color)
+        r._text((bx + pad_x, (by + by2) // 2), txt, sz, (18, 20, 24), True, 'lm')
+        taken.append(box)
+        out.append(box)
+    return out
+
+
 # ---------------- تاریخ شمسی (پورت jalaali-js — هم‌قرارداد با بک‌اند) ----------------
 def tdiv(a: int, b: int) -> int:
     """تقسیم صحیح با گرد کردن به سمت صفر (سازگار با tdiv بک‌اند)."""
@@ -1226,8 +1290,10 @@ class ChartRenderer:
         # لنگر عمودی قیمت (py): اگر وب قیمت واقعی هر نقطه را فرستاده باشد و
         # هم‌طول pts باشد، Y همان قیمت کشیده می‌شود — جای خط دیگر به اسکیل
         # لحظهٔ رندر وابسته نیست؛ وگرنه درصد قدیمی (fallback دادهٔ قدیمی)
+        trend_tags = []
         for ln in (trend_lines or []):
             lcol = hex_to_rgb(ln.get('color'), None) or t['line']
+            is_h = bool(ln.get('horiz'))          # خط افقی سقف/کف (یک قیمت)
             py = ln.get('py') or []
             use_py = isinstance(py, (list, tuple)) and len(py) == len(ln.get('pts') or [])
             pts = []
@@ -1252,9 +1318,21 @@ class ChartRenderer:
                 pts.append((int(px0 + fx * (cx1 - 1 - px0)), yy))
             if len(pts) >= 2:
                 self._polyline(pts, lcol, 2)
-                if len(pts) == 2:
+                if len(pts) == 2 and not is_h:
                     self.d.ellipse([pts[0][0] - 2, pts[0][1] - 2, pts[0][0] + 2, pts[0][1] + 2], fill=lcol)
                     self.d.ellipse([pts[1][0] - 2, pts[1][1] - 2, pts[1][0] + 2, pts[1][1] + 2], fill=lcol)
+                # قیمت نقاط انتهایی خط (خط افقی: یک تگ در سمت راست)
+                if is_h or len(pts) == 2:
+                    for ti in ([len(pts) - 1] if is_h else [0, len(pts) - 1]):
+                        pr = 0.0
+                        if use_py:
+                            try:
+                                pr = float(py[ti])
+                            except (TypeError, ValueError):
+                                pr = 0.0
+                        if not (pr > 0):
+                            pr = lo + (y_bot - pts[ti][1]) / max(1, y_bot - y0) * (hi - lo)
+                        trend_tags.append((pts[ti][0], pts[ti][1], pr, lcol))
 
         # اندیکاتورهای رویِ چارت — سه Moving Average با رنگ‌های متمایز
         for mid, ckey, lnw in MA_PLOTS:
@@ -1311,7 +1389,7 @@ class ChartRenderer:
         self._hl_geo = {'y0': y0, 'y_bot': y_bot, 'px0': px0, 'cx1': cx1,
                         'cx0': cx0, 'slot': slot, 'lo': lo, 'hi': hi,
                         'candles': candles, 'overlay': overlay,
-                        'candle_like': candle_like}
+                        'candle_like': candle_like, 'trend_tags': trend_tags}
         self._mark(rect)
 
     # ---------- برچسب سقف و کف روی چارت (حالت تکی) ----------
@@ -1332,10 +1410,16 @@ class ChartRenderer:
         def x_at(i):
             return geo['cx0'] + i * geo['slot']
 
+        # قیمت خطوط رسم‌شده روی خود چارت (مثل بوم وب) — بعد از عنوان/قیمت درشت
+        # تا زیر آن‌ها پنهان نشود؛ برچسب‌های سقف/کف هم از روی این‌ها رد نشوند.
+        lsize = max(7, int(round(10 * getattr(self, '_line_scale', 1.0))))
+        tag_boxes = draw_trend_prices(self, geo.get('trend_tags') or [], lsize,
+                                      geo['px0'] + 1, geo['cx1'] - 1, y0 + 1, y_bot - 1,
+                                      reserved=getattr(self, '_reserved', []))
         draw_hl_marks(self, t, geo['candles'], geo['overlay'], x_at, y_at,
                       geo['px0'] + 1, geo['cx1'] - 1, y0 + 1, y_bot - 1,
                       size, candle_like=geo['candle_like'],
-                      reserved=getattr(self, '_reserved', []))
+                      reserved=[b for b in (getattr(self, '_reserved', []) or [])] + tag_boxes)
 
     # ---------- پنل ولوم ----------
     def _draw_volume(self, rect, candles):
@@ -1657,6 +1741,7 @@ class ChartRenderer:
                     fonts=fs,
                     price_scale=getattr(self, '_price_scale', 1.0),
                     hl_scale=getattr(self, '_hl_scale', 1.3),
+                    line_scale=getattr(self, '_line_scale', 1.0),
                     x_cal=cfg.get('xAxisCal') or 'jalali',
                     overlay=feed.get('overlay') or None)
 
@@ -1742,6 +1827,8 @@ class ChartRenderer:
         self._price_scale = max(0.6, min(3.0, (cfg.get('priceFont') or 100) / 100.0))
         # ضریب برچسب قیمت سقف/کف — پیش‌فرض ۱۳۰٪ (کمی بزرگ‌تر از قبل)
         self._hl_scale = max(0.6, min(3.0, (cfg.get('hlFont') or 130) / 100.0))
+        # ضریب فونت قیمت روی خطوط رسم‌شده (lineFont — پیش‌فرض ۱۰۰٪)
+        self._line_scale = max(0.6, min(3.0, (cfg.get('lineFont') or 100) / 100.0))
         # اندازهٔ نسبی فونت‌های تاریخ/نام/تایم‌فریم/محور/تیتر (٪)
         fsc = cfg.get('fontScales') or {}
         self._fs = {
